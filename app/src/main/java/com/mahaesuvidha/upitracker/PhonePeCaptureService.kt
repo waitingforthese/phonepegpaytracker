@@ -113,7 +113,7 @@ class PhonePeCaptureService : AccessibilityService() {
         val phone = cache.getString(KEY_PHONE, null)
         val recipientName = cache.getString(KEY_RECIPIENT_NAME, null)
         val bankingName = cache.getString(KEY_BANKING_NAME, null)
-        val composerAmount = if (cache.contains(KEY_COMPOSER_AMOUNT)) cache.getLong(KEY_COMPOSER_AMOUNT) else null
+        val composerAmount: Long? = if (cache.contains(KEY_COMPOSER_AMOUNT)) cache.getLong(KEY_COMPOSER_AMOUNT, 0L) else null
         val receiptAmount = extractAmount(lines)
         val receiptSuffix = extractMaskedPhoneSuffix(lines)
         val finalName = bankingName?.takeIf { it.isNotBlank() } ?: recipientName
