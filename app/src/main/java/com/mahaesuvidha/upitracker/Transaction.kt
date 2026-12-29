@@ -7,5 +7,6 @@ data class Transaction(
     val type: String,
     val app: String,
     val date: String,
-    val note: String = ""
+    val note: String = "",
+    val phoneNumber: String = ""
 )
