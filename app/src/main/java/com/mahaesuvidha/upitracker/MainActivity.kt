@@ -140,7 +140,7 @@ class MainActivity : Activity() {
         controls.addView(diagnosticsButton, LinearLayout.LayoutParams(-1, dp(44)))
         controls.addView(
             label(
-                "Auto-save happens only after a PhonePe success screen and only when name, mobile and amount are all detected.",
+                "Three-screen capture: recipient mobile/name → banking name/amount → green Payment Successful. Saves only after amount verification.",
                 11, Color.DKGRAY, false
             )
         )
@@ -210,20 +210,16 @@ class MainActivity : Activity() {
     }
 
     private fun showCaptureDiagnostics() {
-        val prefs = getSharedPreferences(
-            PhonePeCaptureService.DIAG_PREFS,
-            MODE_PRIVATE
-        )
-        val log = prefs.getString(PhonePeCaptureService.KEY_DIAG_LOG, null)
-            ?: "No PhonePe diagnostic events recorded yet.\\n\\nConfirm Accessibility is ON, perform a small test payment, then check again."
-
+        val log = getSharedPreferences("phonepe_capture_diagnostics", MODE_PRIVATE)
+            .getString("diagnostic_log", "No capture events recorded yet.")
+            ?: "No capture events recorded yet."
         AlertDialog.Builder(this)
-            .setTitle("PhonePe Capture Diagnostics")
+            .setTitle("PhonePe 3-Screen Capture Diagnostics")
             .setMessage(log)
             .setPositiveButton("OK", null)
             .setNeutralButton("Copy Log") { _, _ ->
                 val clipboard = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Capture diagnostics", log))
+                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("PhonePe capture diagnostics", log))
                 Toast.makeText(this, "Diagnostic log copied", Toast.LENGTH_SHORT).show()
             }
             .show()
