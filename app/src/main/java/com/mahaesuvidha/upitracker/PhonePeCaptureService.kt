@@ -24,10 +24,25 @@ class PhonePeCaptureService : AccessibilityService() {
         getSharedPreferences("phonepe_live_capture_pending", MODE_PRIVATE)
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event == null || event.packageName?.toString() != PHONEPE_PACKAGE) return
+    private fun diagnostic(message: String) {
+        // Store only status/booleans/counts; never store screen text or sensitive data.
+        val p = getSharedPreferences(DIAG_PREFS, MODE_PRIVATE)
+        val previous = p.getString(KEY_DIAG_LOG, "") ?: ""
+        val stamp = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+        val lines = (previous.lines() + "$stamp  $message").takeLast(30)
+        p.edit().putString(KEY_DIAG_LOG, lines.joinToString("\\n")).apply()
+    }
 
-        val root = rootInActiveWindow ?: return
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event == null) return
+        if (event.packageName?.toString() != PHONEPE_PACKAGE) return
+
+        diagnostic("PhonePe event received; type=${event.eventType}")
+        val root = rootInActiveWindow
+        if (root == null) {
+            diagnostic("STOP: active window/root unavailable")
+            return
+        }
         val lines = mutableListOf<String>()
         collectVisibleText(root, lines)
 
@@ -36,15 +51,23 @@ class PhonePeCaptureService : AccessibilityService() {
             .filter { it.isNotBlank() }
             .distinct()
 
-        if (normalized.isEmpty()) return
+        diagnostic("Visible nodes=${normalized.size}")
+        if (normalized.isEmpty()) {
+            diagnostic("STOP: no readable visible text")
+            return
+        }
 
         val allText = normalized.joinToString("\n")
         val lower = allText.lowercase(Locale.ROOT)
 
         // Do not inspect or process credential-entry screens.
-        if (PIN_OTP_TERMS.any { lower.contains(it) }) return
+        if (PIN_OTP_TERMS.any { lower.contains(it) }) {
+            diagnostic("Skipped credential screen (PIN/OTP keywords)")
+            return
+        }
 
         if (FAILURE_TERMS.any { lower.contains(it) }) {
+            diagnostic("Failure/cancel screen detected; pending cleared")
             clearPending()
             return
         }
@@ -58,6 +81,10 @@ class PhonePeCaptureService : AccessibilityService() {
                 ?: extractRecipientName(normalized)
             val maskedSuffix = extractMaskedPhoneSuffix(normalized)
 
+            diagnostic(
+                "SUCCESS screen detected; amount=${receiptAmount != null}, " +
+                    "receiptName=${!receiptName.isNullOrBlank()}, maskedSuffix=${!maskedSuffix.isNullOrBlank()}"
+            )
             saveSuccessfulReceipt(receiptAmount, receiptName, maskedSuffix)
             return
         }
@@ -68,7 +95,13 @@ class PhonePeCaptureService : AccessibilityService() {
         val amount = extractComposerAmount(normalized)
 
         val hasCandidate = !phone.isNullOrBlank() || !name.isNullOrBlank() || amount != null
-        if (!hasCandidate) return
+        diagnostic(
+            "Candidate scan: phone=${!phone.isNullOrBlank()}, name=${!name.isNullOrBlank()}, amount=${amount != null}"
+        )
+        if (!hasCandidate) {
+            diagnostic("No candidate data found on this screen")
+            return
+        }
 
         val editor = prefs.edit()
         if (!phone.isNullOrBlank()) editor.putString(KEY_PHONE, phone)
@@ -235,6 +268,12 @@ class PhonePeCaptureService : AccessibilityService() {
         val phoneMatchesReceipt = maskedSuffix.isNullOrBlank() ||
             (!pendingPhone.isNullOrBlank() && pendingPhone.endsWith(maskedSuffix))
 
+        diagnostic(
+            "Save checks: fresh=$fresh, phone=${!pendingPhone.isNullOrBlank()}, " +
+                "name=${!finalName.isNullOrBlank()}, phoneSuffixMatch=$phoneMatchesReceipt, " +
+                "receiptAmount=${receiptAmount != null && receiptAmount > 0L}, token=${!token.isNullOrBlank()}"
+        )
+
         if (fresh &&
             !pendingPhone.isNullOrBlank() &&
             !finalName.isNullOrBlank() &&
@@ -251,7 +290,13 @@ class PhonePeCaptureService : AccessibilityService() {
                 date = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()),
                 note = "Live captured from PhonePe successful receipt"
             )
-            TransactionDb(this).use { db -> db.insertCaptured(tx, token) }
+            val insertedId = TransactionDb(this).use { db -> db.insertCaptured(tx, token) }
+            diagnostic(
+                if (insertedId > 0L) "DATABASE SAVE SUCCESS; rowId=$insertedId"
+                else "DATABASE INSERT RETURNED $insertedId (duplicate token or DB error)"
+            )
+        } else {
+            diagnostic("SAVE BLOCKED: one or more required checks failed")
         }
 
         // Always clear this attempt after a success receipt so old details
@@ -267,6 +312,8 @@ class PhonePeCaptureService : AccessibilityService() {
 
     companion object {
         private const val PHONEPE_PACKAGE = "com.phonepe.app"
+        const val DIAG_PREFS = "phonepe_capture_diagnostics"
+        const val KEY_DIAG_LOG = "diagnostic_log"
         private const val KEY_PHONE = "phone"
         private const val KEY_NAME = "name"
         private const val KEY_TYPED_AMOUNT = "typed_amount_paise"

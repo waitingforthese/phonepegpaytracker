@@ -131,6 +131,13 @@ class MainActivity : Activity() {
             }
         }
         controls.addView(liveCaptureButton, LinearLayout.LayoutParams(-1, dp(48)))
+
+        val diagnosticsButton = Button(this).apply {
+            text = "View Capture Diagnostics"
+            isAllCaps = false
+            setOnClickListener { showCaptureDiagnostics() }
+        }
+        controls.addView(diagnosticsButton, LinearLayout.LayoutParams(-1, dp(44)))
         controls.addView(
             label(
                 "Auto-save happens only after a PhonePe success screen and only when name, mobile and amount are all detected.",
@@ -200,6 +207,26 @@ class MainActivity : Activity() {
         liveCaptureButton.setBackgroundColor(
             if (enabled) Color.rgb(35, 125, 78) else Color.rgb(43, 112, 83)
         )
+    }
+
+    private fun showCaptureDiagnostics() {
+        val prefs = getSharedPreferences(
+            PhonePeCaptureService.DIAG_PREFS,
+            MODE_PRIVATE
+        )
+        val log = prefs.getString(PhonePeCaptureService.KEY_DIAG_LOG, null)
+            ?: "No PhonePe diagnostic events recorded yet.\\n\\nConfirm Accessibility is ON, perform a small test payment, then check again."
+
+        AlertDialog.Builder(this)
+            .setTitle("PhonePe Capture Diagnostics")
+            .setMessage(log)
+            .setPositiveButton("OK", null)
+            .setNeutralButton("Copy Log") { _, _ ->
+                val clipboard = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Capture diagnostics", log))
+                Toast.makeText(this, "Diagnostic log copied", Toast.LENGTH_SHORT).show()
+            }
+            .show()
     }
 
     private fun showAddDialog() {
