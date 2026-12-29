@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.app.DatePickerDialog
 import android.content.Intent
+import android.content.ComponentName
 import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
@@ -28,6 +29,7 @@ class MainActivity : Activity() {
     private lateinit var totalsText: TextView
     private lateinit var searchInput: EditText
     private lateinit var appFilter: Spinner
+    private lateinit var liveCaptureButton: Button
     private val currency = NumberFormat.getCurrencyInstance(Locale("en", "IN"))
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -39,7 +41,10 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        if (::listContainer.isInitialized) refresh()
+        if (::listContainer.isInitialized) {
+            refresh()
+            updateLiveCaptureButton()
+        }
     }
 
     private fun buildScreen() {
@@ -109,16 +114,23 @@ class MainActivity : Activity() {
         row.addView(export)
         controls.addView(row)
 
-        val liveCapture = Button(this).apply {
-            text = "Enable PhonePe Live Capture"
+        liveCaptureButton = Button(this).apply {
             isAllCaps = false
             setTextColor(Color.WHITE)
             setBackgroundColor(Color.rgb(43, 112, 83))
             setOnClickListener {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                if (isPhonePeCaptureEnabled()) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "PhonePe Live Capture is already enabled.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } else {
+                    startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                }
             }
         }
-        controls.addView(liveCapture, LinearLayout.LayoutParams(-1, dp(48)))
+        controls.addView(liveCaptureButton, LinearLayout.LayoutParams(-1, dp(48)))
         controls.addView(
             label(
                 "Auto-save happens only after a PhonePe success screen and only when name, mobile and amount are all detected.",
@@ -150,6 +162,7 @@ class MainActivity : Activity() {
         bottom.addView(add, FrameLayout.LayoutParams(-1, dp(52)))
         root.addView(bottom)
         setContentView(root)
+        updateLiveCaptureButton()
 
         searchInput.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
@@ -161,6 +174,32 @@ class MainActivity : Activity() {
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) { refresh() }
         }
+    }
+
+    private fun isPhonePeCaptureEnabled(): Boolean {
+        val expected = ComponentName(this, PhonePeCaptureService::class.java)
+        val enabledServices = Settings.Secure.getString(
+            contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+        ) ?: return false
+
+        return enabledServices.split(':').any { flattened ->
+            ComponentName.unflattenFromString(flattened.trim()) == expected
+        }
+    }
+
+    private fun updateLiveCaptureButton() {
+        if (!::liveCaptureButton.isInitialized) return
+
+        val enabled = isPhonePeCaptureEnabled()
+        liveCaptureButton.text = if (enabled) {
+            "✓ PhonePe Live Capture Active"
+        } else {
+            "Enable PhonePe Live Capture"
+        }
+        liveCaptureButton.setBackgroundColor(
+            if (enabled) Color.rgb(35, 125, 78) else Color.rgb(43, 112, 83)
+        )
     }
 
     private fun showAddDialog() {
