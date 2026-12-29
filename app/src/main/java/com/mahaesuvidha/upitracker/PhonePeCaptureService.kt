@@ -10,8 +10,13 @@ import java.util.Locale
 import java.util.UUID
 
 /**
- * Best-effort, read-only PhonePe UI capture.
- * It never clicks controls or interacts with payment/PIN screens.
+ * Read-only, best-effort PhonePe capture.
+ *
+ * It does not click buttons, initiate payments, read password fields,
+ * or interact with UPI PIN/OTP screens.
+ *
+ * The successful receipt is the authority for the saved amount.
+ * A previously typed amount is NOT used to reject the receipt amount.
  */
 class PhonePeCaptureService : AccessibilityService() {
 
@@ -20,8 +25,7 @@ class PhonePeCaptureService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event == null) return
-        if (event.packageName?.toString() != PHONEPE_PACKAGE) return
+        if (event == null || event.packageName?.toString() != PHONEPE_PACKAGE) return
 
         val root = rootInActiveWindow ?: return
         val lines = mutableListOf<String>()
@@ -31,10 +35,13 @@ class PhonePeCaptureService : AccessibilityService() {
             .map { it.replace(Regex("\\s+"), " ").trim() }
             .filter { it.isNotBlank() }
             .distinct()
+
+        if (normalized.isEmpty()) return
+
         val allText = normalized.joinToString("\n")
         val lower = allText.lowercase(Locale.ROOT)
 
-        // Never inspect text fields on PIN/OTP screens.
+        // Do not inspect or process credential-entry screens.
         if (PIN_OTP_TERMS.any { lower.contains(it) }) return
 
         if (FAILURE_TERMS.any { lower.contains(it) }) {
@@ -43,38 +50,44 @@ class PhonePeCaptureService : AccessibilityService() {
         }
 
         if (SUCCESS_TERMS.any { lower.contains(it) }) {
-            // Require the amount to be visible on this success screen too. This avoids
-            // accidentally saving an old pending candidate when browsing transaction history.
-            val successScreenAmount = extractAmount(normalized)
-            saveIfComplete(successScreenAmount)
+            // On the receipt, the displayed paid amount is authoritative.
+            // This deliberately ignores an earlier amount typed on the composer
+            // (which may be stale or belong to a different payment attempt).
+            val receiptAmount = extractReceiptAmount(normalized)
+            val receiptName = extractHeaderName(normalized)
+                ?: extractRecipientName(normalized)
+            val maskedSuffix = extractMaskedPhoneSuffix(normalized)
+
+            saveSuccessfulReceipt(receiptAmount, receiptName, maskedSuffix)
             return
         }
 
-        // Collect only visible candidate details. No payment is initiated by this service.
+        // Capture visible recipient details before the user completes payment.
         val phone = extractPhone(normalized)
-        val amount = extractAmount(normalized)
-        val name = extractRecipientName(normalized)
+        val name = extractHeaderName(normalized) ?: extractRecipientName(normalized)
+        val amount = extractComposerAmount(normalized)
+
+        val hasCandidate = !phone.isNullOrBlank() || !name.isNullOrBlank() || amount != null
+        if (!hasCandidate) return
 
         val editor = prefs.edit()
         if (!phone.isNullOrBlank()) editor.putString(KEY_PHONE, phone)
         if (!name.isNullOrBlank()) editor.putString(KEY_NAME, name)
-        if (amount != null && amount > 0L) editor.putLong(KEY_AMOUNT, amount)
+        // Keep composer amount only for diagnostics/context. It is not used
+        // as the final saved amount; the successful receipt controls that.
+        if (amount != null && amount > 0L) editor.putLong(KEY_TYPED_AMOUNT, amount)
 
-        val existingToken = prefs.getString(KEY_TOKEN, null)
-        if (existingToken.isNullOrBlank() && (phone != null || name != null || amount != null)) {
+        if (prefs.getString(KEY_TOKEN, null).isNullOrBlank()) {
             editor.putString(KEY_TOKEN, UUID.randomUUID().toString())
         }
-        if (prefs.getLong(KEY_CAPTURED_AT, 0L) == 0L &&
-            (phone != null || name != null || amount != null)
-        ) {
+        if (prefs.getLong(KEY_CAPTURED_AT, 0L) == 0L) {
             editor.putLong(KEY_CAPTURED_AT, System.currentTimeMillis())
         }
         editor.apply()
     }
 
     private fun collectVisibleText(node: AccessibilityNodeInfo?, out: MutableList<String>) {
-        if (node == null) return
-        if (node.isPassword) return
+        if (node == null || node.isPassword) return
         node.text?.toString()?.takeIf { it.isNotBlank() }?.let(out::add)
         node.contentDescription?.toString()?.takeIf { it.isNotBlank() }?.let(out::add)
         for (i in 0 until node.childCount) {
@@ -84,48 +97,84 @@ class PhonePeCaptureService : AccessibilityService() {
 
     private fun extractPhone(lines: List<String>): String? {
         val exact = Regex("^(?:\\+91[ -]?)?([6-9][0-9]{9})$")
-        val labelled = Regex("(?<![0-9])(?:\\+91[ -]?)?([6-9][0-9]{9})(?![0-9])")
+        val embedded = Regex("(?<![0-9])(?:\\+91[ -]?)?([6-9][0-9]{9})(?![0-9])")
+
         for (line in lines) {
-            val trimmed = line.trim()
-            val exactMatch = exact.matchEntire(trimmed)
-            if (exactMatch != null) return exactMatch.groupValues[1]
-            val lower = trimmed.lowercase(Locale.ROOT)
-            if (listOf("mobile", "phone", "number", "pay to", "recipient").any { lower.contains(it) }) {
-                val match = labelled.find(trimmed)
-                if (match != null) return match.groupValues[1]
+            val value = line.trim()
+            exact.matchEntire(value)?.let { return it.groupValues[1] }
+
+            // A complete number may appear in a contact card without a label.
+            if (value.matches(Regex("[+0-9() -]{10,18}"))) {
+                embedded.find(value)?.let { return it.groupValues[1] }
+            }
+
+            val lower = value.lowercase(Locale.ROOT)
+            if (PHONE_LABELS.any { lower.contains(it) }) {
+                embedded.find(value)?.let { return it.groupValues[1] }
             }
         }
         return null
     }
 
-    private fun extractAmount(lines: List<String>): Long? {
-        val amountRegex = Regex("(?:₹|\\bINR\\s*|\\bRs\\.?\\s*)([0-9][0-9,]*(?:\\.[0-9]{1,2})?)", RegexOption.IGNORE_CASE)
-        val candidates = linkedSetOf<Long>()
+    /**
+     * The receipt may show only +91 ••••• •9899.
+     * Return the visible final four digits for matching against the full
+     * number captured on the preceding recipient/contact screen.
+     */
+    private fun extractMaskedPhoneSuffix(lines: List<String>): String? {
+        val masked = Regex("(?i)(?:\\+91\\s*)?[•*xX.\\s-]{2,}([0-9]{4})")
         for (line in lines) {
-            val lower = line.lowercase(Locale.ROOT)
-            val match = amountRegex.find(line)
-            if (match != null && (line.contains("₹") || lower.contains("inr") || lower.contains("rs"))) {
-                val value = match.groupValues[1].replace(",", "")
-                try {
-                    val paise = BigDecimal(value).movePointRight(2).longValueExact()
-                    if (paise > 0L) candidates += paise
-                } catch (_: Exception) {
-                    // Ignore malformed or non-currency text.
-                }
-            } else if (lower.startsWith("amount")) {
-                val number = Regex("([0-9][0-9,]*(?:\\.[0-9]{1,2})?)").find(line)
-                if (number != null) {
-                    try {
-                        val paise = BigDecimal(number.groupValues[1].replace(",", ""))
-                            .movePointRight(2).longValueExact()
-                        if (paise > 0L) candidates += paise
-                    } catch (_: Exception) {
-                        // Ignore malformed amount.
-                    }
-                }
+            masked.find(line)?.let { return it.groupValues[1] }
+        }
+        return null
+    }
+
+    /**
+     * PhonePe's header/receipt layout commonly places the recipient name
+     * immediately before a masked +91 phone line.
+     */
+    private fun extractHeaderName(lines: List<String>): String? {
+        val maskedPhoneLine = Regex("(?i).*(?:\\+91)?.*[•*xX].*[0-9]{2,4}.*")
+        for (i in lines.indices) {
+            if (maskedPhoneLine.matches(lines[i].trim()) && i > 0) {
+                cleanName(lines[i - 1])?.let { return it }
             }
         }
-        return candidates.singleOrNull()
+        return null
+    }
+
+    private fun extractComposerAmount(lines: List<String>): Long? {
+        // This is only a candidate from the pre-payment screen.
+        // Do not require it to equal the receipt amount.
+        val amountRegex = Regex("(?:₹|\\bINR\\s*|\\bRs\\.?\\s*)([0-9][0-9,]*(?:\\.[0-9]{1,2})?)", RegexOption.IGNORE_CASE)
+        for (line in lines) {
+            val match = amountRegex.find(line) ?: continue
+            val value = match.groupValues[1].replace(",", "")
+            parsePaise(value)?.let { if (it > 0L) return it }
+        }
+        return null
+    }
+
+    private fun extractReceiptAmount(lines: List<String>): Long? {
+        // Prefer the first currency amount in the successful receipt's visible
+        // text order. This avoids treating a later advertisement amount as the
+        // transaction amount. The receipt screenshot places the paid amount
+        // above the ad area.
+        val amountRegex = Regex("(?:₹|\\bINR\\s*|\\bRs\\.?\\s*)([0-9][0-9,]*(?:\\.[0-9]{1,2})?)", RegexOption.IGNORE_CASE)
+        for (line in lines) {
+            val match = amountRegex.find(line) ?: continue
+            val value = match.groupValues[1].replace(",", "")
+            parsePaise(value)?.let { if (it > 0L) return it }
+        }
+        return null
+    }
+
+    private fun parsePaise(value: String): Long? {
+        return try {
+            BigDecimal(value).movePointRight(2).longValueExact()
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun extractRecipientName(lines: List<String>): String? {
@@ -134,56 +183,79 @@ class PhonePeCaptureService : AccessibilityService() {
             val current = lines[i].trim()
             val lower = current.lowercase(Locale.ROOT).trimEnd(':')
             if (lower in labels && i + 1 < lines.size) {
-                val candidate = cleanName(lines[i + 1])
-                if (candidate != null) return candidate
+                cleanName(lines[i + 1])?.let { return it }
             }
+
             val inline = Regex(
                 "(?i)^(?:pay to|send to|recipient|paying|paid to)\\s*[:\\-]?\\s*(.{3,})$"
             ).matchEntire(current)
             if (inline != null) {
                 cleanName(inline.groupValues[1])?.let { return it }
             }
+
+            // PhonePe may label the legal/bank account holder name this way.
+            val bankingName = Regex("(?i)^banking name\\s*:\\s*(.{3,})$")
+                .matchEntire(current)
+            if (bankingName != null) {
+                cleanName(bankingName.groupValues[1])?.let { return it }
+            }
         }
         return null
     }
 
     private fun cleanName(raw: String): String? {
-        val value = raw.trim().replace(Regex("\\s+"), " ")
+        val value = raw.trim().replace(Regex("\\s+"), " ").trim(':', '-', ' ')
         if (value.length !in 3..70) return null
         if (value.any { it.isDigit() }) return null
         val lower = value.lowercase(Locale.ROOT)
         val blocked = listOf(
             "payment", "amount", "enter", "continue", "cancel", "phonepe",
-            "upi pin", "bank account", "available balance", "confirm"
+            "upi pin", "bank account", "available balance", "confirm",
+            "payment successful", "view details", "share receipt", "split expense"
         )
         if (blocked.any { lower.contains(it) }) return null
         if (value.count { it.isLetter() } < 3) return null
         return value
     }
 
-    private fun saveIfComplete(successScreenAmount: Long?) {
+    private fun saveSuccessfulReceipt(
+        receiptAmount: Long?,
+        receiptName: String?,
+        maskedSuffix: String?
+    ) {
         val capturedAt = prefs.getLong(KEY_CAPTURED_AT, 0L)
         val fresh = capturedAt > 0L &&
             System.currentTimeMillis() - capturedAt <= MAX_PENDING_AGE_MS
-        val phone = prefs.getString(KEY_PHONE, null)
-        val name = prefs.getString(KEY_NAME, null)
-        val amount = prefs.getLong(KEY_AMOUNT, 0L)
+
+        val pendingPhone = prefs.getString(KEY_PHONE, null)
+        val pendingName = prefs.getString(KEY_NAME, null)
         val token = prefs.getString(KEY_TOKEN, null)
 
-        if (fresh && !phone.isNullOrBlank() && !name.isNullOrBlank() &&
-            amount > 0L && successScreenAmount == amount && !token.isNullOrBlank()
+        val finalName = receiptName ?: pendingName
+        val phoneMatchesReceipt = maskedSuffix.isNullOrBlank() ||
+            (!pendingPhone.isNullOrBlank() && pendingPhone.endsWith(maskedSuffix))
+
+        if (fresh &&
+            !pendingPhone.isNullOrBlank() &&
+            !finalName.isNullOrBlank() &&
+            phoneMatchesReceipt &&
+            receiptAmount != null && receiptAmount > 0L &&
+            !token.isNullOrBlank()
         ) {
             val tx = Transaction(
-                person = name,
-                phoneNumber = phone,
-                amountPaise = amount,
+                person = finalName,
+                phoneNumber = pendingPhone,
+                amountPaise = receiptAmount,
                 type = "Debit",
                 app = "PhonePe",
                 date = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()),
-                note = "Live captured after PhonePe success"
+                note = "Live captured from PhonePe successful receipt"
             )
             TransactionDb(this).use { db -> db.insertCaptured(tx, token) }
         }
+
+        // Always clear this attempt after a success receipt so old details
+        // cannot be reused for a later payment.
         clearPending()
     }
 
@@ -197,11 +269,12 @@ class PhonePeCaptureService : AccessibilityService() {
         private const val PHONEPE_PACKAGE = "com.phonepe.app"
         private const val KEY_PHONE = "phone"
         private const val KEY_NAME = "name"
-        private const val KEY_AMOUNT = "amount_paise"
+        private const val KEY_TYPED_AMOUNT = "typed_amount_paise"
         private const val KEY_TOKEN = "capture_token"
         private const val KEY_CAPTURED_AT = "captured_at"
         private const val MAX_PENDING_AGE_MS = 15 * 60 * 1000L
 
+        private val PHONE_LABELS = listOf("mobile", "phone", "number", "pay to", "recipient")
         private val SUCCESS_TERMS = listOf(
             "payment successful",
             "paid successfully",
