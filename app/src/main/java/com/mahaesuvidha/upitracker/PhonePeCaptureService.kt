@@ -25,22 +25,33 @@ class PhonePeCaptureService : AccessibilityService() {
     }
 
     private fun diagnostic(message: String) {
-        // Store only status/booleans/counts; never store screen text or sensitive data.
+        // Diagnostics contain statuses only, never visible text or personal data.
         val p = getSharedPreferences(DIAG_PREFS, MODE_PRIVATE)
         val previous = p.getString(KEY_DIAG_LOG, "") ?: ""
         val stamp = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
-        val lines = (previous.lines() + "$stamp  $message").takeLast(30)
+        val lines = (previous.lines() + "$stamp  $message").filter { it.isNotBlank() }.takeLast(40)
         p.edit().putString(KEY_DIAG_LOG, lines.joinToString("\\n")).apply()
+    }
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        diagnostic("SERVICE CONNECTED: Android started the accessibility service")
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
-        if (event.packageName?.toString() != PHONEPE_PACKAGE) return
+        val sourcePackage = event.packageName?.toString().orEmpty()
+        if (sourcePackage != PHONEPE_PACKAGE) {
+            // Proves that the service is receiving Android accessibility events,
+            // without recording which other app generated them.
+            diagnostic("Non-PhonePe accessibility event received")
+            return
+        }
 
-        diagnostic("PhonePe event received; type=${event.eventType}")
+        diagnostic("PHONEPE EVENT RECEIVED: type=${event.eventType}")
         val root = rootInActiveWindow
         if (root == null) {
-            diagnostic("STOP: active window/root unavailable")
+            diagnostic("PhonePe event but active window content unavailable")
             return
         }
         val lines = mutableListOf<String>()
@@ -51,9 +62,9 @@ class PhonePeCaptureService : AccessibilityService() {
             .filter { it.isNotBlank() }
             .distinct()
 
-        diagnostic("Visible nodes=${normalized.size}")
+        diagnostic("PhonePe readable text nodes=${normalized.size}")
         if (normalized.isEmpty()) {
-            diagnostic("STOP: no readable visible text")
+            diagnostic("PhonePe window has no readable text nodes")
             return
         }
 
@@ -62,12 +73,12 @@ class PhonePeCaptureService : AccessibilityService() {
 
         // Do not inspect or process credential-entry screens.
         if (PIN_OTP_TERMS.any { lower.contains(it) }) {
-            diagnostic("Skipped credential screen (PIN/OTP keywords)")
+            diagnostic("Credential screen skipped")
             return
         }
 
         if (FAILURE_TERMS.any { lower.contains(it) }) {
-            diagnostic("Failure/cancel screen detected; pending cleared")
+            diagnostic("Payment failure/cancel detected; pending cleared")
             clearPending()
             return
         }
@@ -82,8 +93,8 @@ class PhonePeCaptureService : AccessibilityService() {
             val maskedSuffix = extractMaskedPhoneSuffix(normalized)
 
             diagnostic(
-                "SUCCESS screen detected; amount=${receiptAmount != null}, " +
-                    "receiptName=${!receiptName.isNullOrBlank()}, maskedSuffix=${!maskedSuffix.isNullOrBlank()}"
+                "SUCCESS phrase detected; amountFound=${receiptAmount != null}; " +
+                    "nameFound=${!receiptName.isNullOrBlank()}; maskedPhoneFound=${!maskedSuffix.isNullOrBlank()}"
             )
             saveSuccessfulReceipt(receiptAmount, receiptName, maskedSuffix)
             return
@@ -96,12 +107,10 @@ class PhonePeCaptureService : AccessibilityService() {
 
         val hasCandidate = !phone.isNullOrBlank() || !name.isNullOrBlank() || amount != null
         diagnostic(
-            "Candidate scan: phone=${!phone.isNullOrBlank()}, name=${!name.isNullOrBlank()}, amount=${amount != null}"
+            "Pre-payment scan: phoneFound=${!phone.isNullOrBlank()}; " +
+                "nameFound=${!name.isNullOrBlank()}; amountFound=${amount != null}"
         )
-        if (!hasCandidate) {
-            diagnostic("No candidate data found on this screen")
-            return
-        }
+        if (!hasCandidate) return
 
         val editor = prefs.edit()
         if (!phone.isNullOrBlank()) editor.putString(KEY_PHONE, phone)
@@ -269,9 +278,9 @@ class PhonePeCaptureService : AccessibilityService() {
             (!pendingPhone.isNullOrBlank() && pendingPhone.endsWith(maskedSuffix))
 
         diagnostic(
-            "Save checks: fresh=$fresh, phone=${!pendingPhone.isNullOrBlank()}, " +
-                "name=${!finalName.isNullOrBlank()}, phoneSuffixMatch=$phoneMatchesReceipt, " +
-                "receiptAmount=${receiptAmount != null && receiptAmount > 0L}, token=${!token.isNullOrBlank()}"
+            "Save validation: fresh=$fresh; phoneFound=${!pendingPhone.isNullOrBlank()}; " +
+                "nameFound=${!finalName.isNullOrBlank()}; suffixMatch=$phoneMatchesReceipt; " +
+                "receiptAmountValid=${receiptAmount != null && receiptAmount > 0L}; tokenFound=${!token.isNullOrBlank()}"
         )
 
         if (fresh &&
@@ -290,13 +299,10 @@ class PhonePeCaptureService : AccessibilityService() {
                 date = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()),
                 note = "Live captured from PhonePe successful receipt"
             )
-            val insertedId = TransactionDb(this).use { db -> db.insertCaptured(tx, token) }
-            diagnostic(
-                if (insertedId > 0L) "DATABASE SAVE SUCCESS; rowId=$insertedId"
-                else "DATABASE INSERT RETURNED $insertedId (duplicate token or DB error)"
-            )
+            val rowId = TransactionDb(this).use { db -> db.insertCaptured(tx, token) }
+            diagnostic("DATABASE INSERT RESULT: rowId=$rowId (0 means duplicate token or insert ignored)")
         } else {
-            diagnostic("SAVE BLOCKED: one or more required checks failed")
+            diagnostic("SAVE BLOCKED: validation condition failed")
         }
 
         // Always clear this attempt after a success receipt so old details
