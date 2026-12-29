@@ -35,8 +35,19 @@ class PhonePeCaptureService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null || event.packageName?.toString() != PHONEPE_PACKAGE) return
 
-        val root = rootInActiveWindow ?: run {
-            log("PhonePe event: window unavailable")
+        // PhonePe may dispatch content-change events while rootInActiveWindow
+        // is temporarily null. Try the active accessibility window, then the
+        // event source as a fallback instead of dropping the event immediately.
+        val root = try {
+            rootInActiveWindow
+                ?: windows.firstOrNull { it.isActive }?.root
+                ?: event.source
+        } catch (_: Exception) {
+            event.source
+        }
+
+        if (root == null) {
+            log("PhonePe event: no accessible root/source; eventType=${event.eventType}")
             return
         }
 
