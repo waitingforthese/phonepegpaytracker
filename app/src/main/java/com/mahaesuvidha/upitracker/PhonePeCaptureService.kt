@@ -10,287 +10,289 @@ import java.util.Locale
 import java.util.UUID
 
 /**
- * Three-screen PhonePe capture:
- * 1) Recipient/contact screen: full mobile + optional visible recipient name.
- * 2) Transfer composer: Banking name + entered amount.
- * 3) Green Payment Successful receipt: final amount verification and one DB insert.
+ * Read-only, best-effort PhonePe capture.
  *
- * Read-only: does not click, initiate payments, or inspect PIN/OTP/password fields.
+ * It does not click buttons, initiate payments, read password fields,
+ * or interact with UPI PIN/OTP screens.
+ *
+ * The successful receipt is the authority for the saved amount.
+ * A previously typed amount is NOT used to reject the receipt amount.
  */
 class PhonePeCaptureService : AccessibilityService() {
 
-    private val cache by lazy {
-        getSharedPreferences(CACHE_PREFS, MODE_PRIVATE)
-    }
-
-    private val diagnostics by lazy {
-        getSharedPreferences(DIAG_PREFS, MODE_PRIVATE)
-    }
-
-    override fun onServiceConnected() {
-        super.onServiceConnected()
-        log("SERVICE CONNECTED")
+    private val prefs by lazy {
+        getSharedPreferences("phonepe_live_capture_pending", MODE_PRIVATE)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null || event.packageName?.toString() != PHONEPE_PACKAGE) return
 
-        // PhonePe may dispatch content-change events while rootInActiveWindow
-        // is temporarily null. Try the active accessibility window, then the
-        // event source as a fallback instead of dropping the event immediately.
-        val root = try {
-            rootInActiveWindow
-                ?: windows.firstOrNull { it.isActive }?.root
-                ?: event.source
-        } catch (_: Exception) {
-            event.source
-        }
-
-        if (root == null) {
-            log("PhonePe event: no accessible root/source; eventType=${event.eventType}")
-            return
-        }
-
+        val root = rootInActiveWindow ?: return
         val lines = mutableListOf<String>()
         collectVisibleText(root, lines)
-        val screen = lines.map { it.replace(Regex("\\s+"), " ").trim() }
-            .filter { it.isNotBlank() }.distinct()
-        if (screen.isEmpty()) {
-            log("PhonePe event: no readable nodes")
-            return
-        }
 
-        val text = screen.joinToString("\n")
-        val lower = text.lowercase(Locale.ROOT)
+        val normalized = lines
+            .map { it.replace(Regex("\\s+"), " ").trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
 
-        // Credential screens are never parsed or cached.
-        if (PIN_OTP_TERMS.any { lower.contains(it) }) {
-            log("Credential screen ignored")
-            return
-        }
+        if (normalized.isEmpty()) return
 
-        // Screen 3: only a positive success receipt can trigger a database write.
-        if (SUCCESS_TERMS.any { lower.contains(it) }) {
-            handleSuccessScreen(screen)
-            return
-        }
+        val allText = normalized.joinToString("\n")
+        val lower = allText.lowercase(Locale.ROOT)
+
+        // Do not inspect or process credential-entry screens.
+        if (PIN_OTP_TERMS.any { lower.contains(it) }) return
 
         if (FAILURE_TERMS.any { lower.contains(it) }) {
-            clearSession("Payment failed/cancelled; cache cleared")
+            clearPending()
             return
         }
 
-        // Screen 1: recipient/contact screen. A full mobile number is the anchor.
-        val phone = extractPhone(screen)
-        if (!phone.isNullOrBlank()) {
-            val currentPhone = cache.getString(KEY_PHONE, null)
-            val startedAt = cache.getLong(KEY_STARTED_AT, 0L)
-            val expired = startedAt == 0L || System.currentTimeMillis() - startedAt > SESSION_TTL_MS
-            val newRecipient = !currentPhone.isNullOrBlank() && currentPhone != phone
-            if (expired || newRecipient) clearSession("New recipient session")
-            val recipientName = extractNameNearPhone(screen, phone)
-                ?: extractLabeledRecipientName(screen)
-            cache.edit()
-                .putString(KEY_PHONE, phone)
-                .putString(KEY_RECIPIENT_NAME, recipientName ?: cache.getString(KEY_RECIPIENT_NAME, null))
-                .putLong(KEY_STARTED_AT, if (cache.getLong(KEY_STARTED_AT, 0L) == 0L) System.currentTimeMillis() else cache.getLong(KEY_STARTED_AT, 0L))
-                .putString(KEY_SESSION_ID, cache.getString(KEY_SESSION_ID, null) ?: UUID.randomUUID().toString())
-                .apply()
-            log("SCREEN 1 recipient: phone=true; name=${!recipientName.isNullOrBlank()}")
-        }
+        if (SUCCESS_TERMS.any { lower.contains(it) }) {
+            // On the receipt, the displayed paid amount is authoritative.
+            // This deliberately ignores an earlier amount typed on the composer
+            // (which may be stale or belong to a different payment attempt).
+            val receiptAmount = extractReceiptAmount(normalized)
+            val receiptName = extractHeaderName(normalized)
+                ?: extractRecipientName(normalized)
+            val maskedSuffix = extractMaskedPhoneSuffix(normalized)
 
-        // Screen 2: banking-name/amount composer. Store these only in the same
-        // short-lived session anchored by Screen 1.
-        val bankingName = extractBankingName(screen)
-        val composerAmount = extractComposerAmount(screen)
-        val hasSession = !cache.getString(KEY_PHONE, null).isNullOrBlank() &&
-            cache.getLong(KEY_STARTED_AT, 0L) > 0L &&
-            System.currentTimeMillis() - cache.getLong(KEY_STARTED_AT, 0L) <= SESSION_TTL_MS
-
-        if (hasSession && (!bankingName.isNullOrBlank() || composerAmount != null)) {
-            val editor = cache.edit()
-            if (!bankingName.isNullOrBlank()) editor.putString(KEY_BANKING_NAME, bankingName)
-            if (composerAmount != null && composerAmount > 0L) editor.putLong(KEY_COMPOSER_AMOUNT, composerAmount)
-            editor.apply()
-            log("SCREEN 2 composer: bankingName=${!bankingName.isNullOrBlank()}; amount=${composerAmount != null}")
-        }
-    }
-
-    private fun handleSuccessScreen(lines: List<String>) {
-        val now = System.currentTimeMillis()
-        val startedAt = cache.getLong(KEY_STARTED_AT, 0L)
-        val fresh = startedAt > 0L && now - startedAt <= SESSION_TTL_MS
-
-        val phone = cache.getString(KEY_PHONE, null)
-        val recipientName = cache.getString(KEY_RECIPIENT_NAME, null)
-        val bankingName = cache.getString(KEY_BANKING_NAME, null)
-        val composerAmount: Long? = if (cache.contains(KEY_COMPOSER_AMOUNT)) cache.getLong(KEY_COMPOSER_AMOUNT, 0L) else null
-        val receiptAmount = extractAmount(lines)
-        val receiptSuffix = extractMaskedPhoneSuffix(lines)
-        val finalName = bankingName?.takeIf { it.isNotBlank() } ?: recipientName
-        val phoneMatches = receiptSuffix.isNullOrBlank() ||
-            (!phone.isNullOrBlank() && phone.endsWith(receiptSuffix))
-        val amountMatches = composerAmount != null && receiptAmount != null && composerAmount == receiptAmount
-        val sessionId = cache.getString(KEY_SESSION_ID, null)
-
-        log("SCREEN 3 success: fresh=$fresh; phone=${!phone.isNullOrBlank()}; name=${!finalName.isNullOrBlank()}; composerAmount=${composerAmount != null}; receiptAmount=${receiptAmount != null}; amountMatch=$amountMatches; phoneMatch=$phoneMatches")
-
-        if (!fresh || phone.isNullOrBlank() || finalName.isNullOrBlank() ||
-            composerAmount == null || receiptAmount == null || !amountMatches ||
-            !phoneMatches || sessionId.isNullOrBlank()
-        ) {
-            log("SAVE BLOCKED: three-screen verification incomplete")
-            clearSession("Success receipt did not pass validation; cache cleared")
+            saveSuccessfulReceipt(receiptAmount, receiptName, maskedSuffix)
             return
         }
 
-        val tx = Transaction(
-            person = finalName,
-            phoneNumber = phone,
-            amountPaise = receiptAmount,
-            type = "Debit",
-            app = "PhonePe",
-            date = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()),
-            note = if (!bankingName.isNullOrBlank()) "Recipient: ${recipientName.orEmpty()}; Banking name: $bankingName; 3-screen live capture" else "3-screen PhonePe live capture"
-        )
-        try {
-            val rowId = TransactionDb(this).use { it.insertCaptured(tx, sessionId) }
-            if (rowId > 0L) log("CAPTURE SAVED: rowId=$rowId; cache cleared")
-            else log("DATABASE INSERT IGNORED: duplicate session token")
-        } catch (e: Exception) {
-            log("DATABASE SAVE ERROR: ${e.javaClass.simpleName}")
-        } finally {
-            clearSession("Session finished")
+        // Capture visible recipient details before the user completes payment.
+        val phone = extractPhone(normalized)
+        val name = extractHeaderName(normalized) ?: extractRecipientName(normalized)
+        val amount = extractComposerAmount(normalized)
+
+        val hasCandidate = !phone.isNullOrBlank() || !name.isNullOrBlank() || amount != null
+        if (!hasCandidate) return
+
+        val editor = prefs.edit()
+        if (!phone.isNullOrBlank()) editor.putString(KEY_PHONE, phone)
+        if (!name.isNullOrBlank()) editor.putString(KEY_NAME, name)
+        // Keep composer amount only for diagnostics/context. It is not used
+        // as the final saved amount; the successful receipt controls that.
+        if (amount != null && amount > 0L) editor.putLong(KEY_TYPED_AMOUNT, amount)
+
+        if (prefs.getString(KEY_TOKEN, null).isNullOrBlank()) {
+            editor.putString(KEY_TOKEN, UUID.randomUUID().toString())
         }
-    }
-
-    private fun extractPhone(lines: List<String>): String? {
-        val pattern = Regex("(?<!\\d)(?:\\+91[\\s-]?)?([6-9]\\d{9})(?!\\d)")
-        for (line in lines) pattern.find(line)?.let { return it.groupValues[1] }
-        return null
-    }
-
-    private fun extractNameNearPhone(lines: List<String>, phone: String): String? {
-        val index = lines.indexOfFirst { it.contains(phone) }
-        if (index < 0) return null
-        for (i in (index - 1).coerceAtLeast(0) downTo 0) {
-            val candidate = cleanName(lines[i]) ?: continue
-            if (candidate.lowercase(Locale.ROOT) !in NON_NAME_LABELS) return candidate
+        if (prefs.getLong(KEY_CAPTURED_AT, 0L) == 0L) {
+            editor.putLong(KEY_CAPTURED_AT, System.currentTimeMillis())
         }
-        return null
-    }
-
-    private fun extractLabeledRecipientName(lines: List<String>): String? {
-        val labels = listOf("recipient", "pay to", "send to", "contact name")
-        for (i in lines.indices) {
-            val lower = lines[i].lowercase(Locale.ROOT).trim().trimEnd(':')
-            if (lower in labels && i + 1 < lines.size) cleanName(lines[i + 1])?.let { return it }
-        }
-        return null
-    }
-
-    private fun extractBankingName(lines: List<String>): String? {
-        for (i in lines.indices) {
-            val line = lines[i].trim()
-            val inline = Regex("(?i)^banking\\s+name\\s*:\\s*(.+)$").matchEntire(line)
-            if (inline != null) cleanName(inline.groupValues[1])?.let { return it }
-            if (line.equals("Banking name:", true) || line.equals("Banking name", true)) {
-                if (i + 1 < lines.size) cleanName(lines[i + 1])?.let { return it }
-            }
-            if (line.startsWith("Transfer Money to", true) && i + 1 < lines.size) {
-                val next = lines[i + 1]
-                val embedded = Regex("(?i)Banking\\s+name\\s*:\\s*(.+)").find(next)
-                if (embedded != null) cleanName(embedded.groupValues[1])?.let { return it }
-                if (next.startsWith("Banking name", true) && i + 2 < lines.size) {
-                    cleanName(lines[i + 2])?.let { return it }
-                }
-            }
-        }
-        return null
-    }
-
-    private fun extractComposerAmount(lines: List<String>): Long? {
-        // On the transfer composer, old chat/payment bubbles can contain older
-        // rupee amounts above the current amount field. The current entry is
-        // normally the last currency value in the visible text order.
-        val currency = Regex("(?:₹|\\bINR\\s*|\\bRs\\.?\\s*)([0-9][0-9,]*(?:\\.[0-9]{1,2})?)", RegexOption.IGNORE_CASE)
-        val values = mutableListOf<Long>()
-        for (line in lines) {
-            currency.findAll(line).forEach { match ->
-                parsePaise(match.groupValues[1].replace(",", ""))?.let { if (it > 0L) values += it }
-            }
-        }
-        return values.lastOrNull()
-    }
-
-    private fun extractAmount(lines: List<String>): Long? {
-        val currency = Regex("(?:₹|\\bINR\\s*|\\bRs\\.?\\s*)([0-9][0-9,]*(?:\\.[0-9]{1,2})?)", RegexOption.IGNORE_CASE)
-        for (line in lines) {
-            val match = currency.find(line) ?: continue
-            parsePaise(match.groupValues[1].replace(",", ""))?.let { if (it > 0L) return it }
-        }
-        return null
-    }
-
-    private fun extractMaskedPhoneSuffix(lines: List<String>): String? {
-        val masked = Regex("(?i)(?:\\+91\\s*)?[•*xX.\\s-]{2,}([0-9]{4})")
-        for (line in lines) masked.find(line)?.let { return it.groupValues[1] }
-        return null
-    }
-
-    private fun parsePaise(value: String): Long? = try {
-        BigDecimal(value).movePointRight(2).longValueExact()
-    } catch (_: Exception) { null }
-
-    private fun cleanName(raw: String): String? {
-        val value = raw.trim().replace(Regex("\\s+"), " ").trim(':', '-', ' ')
-        if (value.length !in 3..70 || value.any { it.isDigit() } || value.count { it.isLetter() } < 3) return null
-        val lower = value.lowercase(Locale.ROOT)
-        if (NON_NAME_LABELS.any { lower == it || lower.contains(it) }) return null
-        return value
+        editor.apply()
     }
 
     private fun collectVisibleText(node: AccessibilityNodeInfo?, out: MutableList<String>) {
         if (node == null || node.isPassword) return
         node.text?.toString()?.takeIf { it.isNotBlank() }?.let(out::add)
         node.contentDescription?.toString()?.takeIf { it.isNotBlank() }?.let(out::add)
-        for (i in 0 until node.childCount) collectVisibleText(node.getChild(i), out)
+        for (i in 0 until node.childCount) {
+            collectVisibleText(node.getChild(i), out)
+        }
     }
 
-    private fun clearSession(reason: String) {
-        cache.edit().clear().apply()
-        log("CACHE CLEARED: $reason")
+    private fun extractPhone(lines: List<String>): String? {
+        val exact = Regex("^(?:\\+91[ -]?)?([6-9][0-9]{9})$")
+        val embedded = Regex("(?<![0-9])(?:\\+91[ -]?)?([6-9][0-9]{9})(?![0-9])")
+
+        for (line in lines) {
+            val value = line.trim()
+            exact.matchEntire(value)?.let { return it.groupValues[1] }
+
+            // A complete number may appear in a contact card without a label.
+            if (value.matches(Regex("[+0-9() -]{10,18}"))) {
+                embedded.find(value)?.let { return it.groupValues[1] }
+            }
+
+            val lower = value.lowercase(Locale.ROOT)
+            if (PHONE_LABELS.any { lower.contains(it) }) {
+                embedded.find(value)?.let { return it.groupValues[1] }
+            }
+        }
+        return null
     }
 
-    private fun log(message: String) {
-        val old = diagnostics.getString(KEY_DIAG_LOG, "") ?: ""
-        val stamp = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
-        val lines = (old.split('\n').filter { it.isNotBlank() } + "$stamp  $message").takeLast(50)
-        diagnostics.edit().putString(KEY_DIAG_LOG, lines.joinToString("\n")).apply()
+    /**
+     * The receipt may show only +91 ••••• •9899.
+     * Return the visible final four digits for matching against the full
+     * number captured on the preceding recipient/contact screen.
+     */
+    private fun extractMaskedPhoneSuffix(lines: List<String>): String? {
+        val masked = Regex("(?i)(?:\\+91\\s*)?[•*xX.\\s-]{2,}([0-9]{4})")
+        for (line in lines) {
+            masked.find(line)?.let { return it.groupValues[1] }
+        }
+        return null
+    }
+
+    /**
+     * PhonePe's header/receipt layout commonly places the recipient name
+     * immediately before a masked +91 phone line.
+     */
+    private fun extractHeaderName(lines: List<String>): String? {
+        val maskedPhoneLine = Regex("(?i).*(?:\\+91)?.*[•*xX].*[0-9]{2,4}.*")
+        for (i in lines.indices) {
+            if (maskedPhoneLine.matches(lines[i].trim()) && i > 0) {
+                cleanName(lines[i - 1])?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun extractComposerAmount(lines: List<String>): Long? {
+        // This is only a candidate from the pre-payment screen.
+        // Do not require it to equal the receipt amount.
+        val amountRegex = Regex("(?:₹|\\bINR\\s*|\\bRs\\.?\\s*)([0-9][0-9,]*(?:\\.[0-9]{1,2})?)", RegexOption.IGNORE_CASE)
+        for (line in lines) {
+            val match = amountRegex.find(line) ?: continue
+            val value = match.groupValues[1].replace(",", "")
+            parsePaise(value)?.let { if (it > 0L) return it }
+        }
+        return null
+    }
+
+    private fun extractReceiptAmount(lines: List<String>): Long? {
+        // Prefer the first currency amount in the successful receipt's visible
+        // text order. This avoids treating a later advertisement amount as the
+        // transaction amount. The receipt screenshot places the paid amount
+        // above the ad area.
+        val amountRegex = Regex("(?:₹|\\bINR\\s*|\\bRs\\.?\\s*)([0-9][0-9,]*(?:\\.[0-9]{1,2})?)", RegexOption.IGNORE_CASE)
+        for (line in lines) {
+            val match = amountRegex.find(line) ?: continue
+            val value = match.groupValues[1].replace(",", "")
+            parsePaise(value)?.let { if (it > 0L) return it }
+        }
+        return null
+    }
+
+    private fun parsePaise(value: String): Long? {
+        return try {
+            BigDecimal(value).movePointRight(2).longValueExact()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun extractRecipientName(lines: List<String>): String? {
+        val labels = setOf("to", "pay to", "recipient", "send to", "paying", "paid to")
+        for (i in lines.indices) {
+            val current = lines[i].trim()
+            val lower = current.lowercase(Locale.ROOT).trimEnd(':')
+            if (lower in labels && i + 1 < lines.size) {
+                cleanName(lines[i + 1])?.let { return it }
+            }
+
+            val inline = Regex(
+                "(?i)^(?:pay to|send to|recipient|paying|paid to)\\s*[:\\-]?\\s*(.{3,})$"
+            ).matchEntire(current)
+            if (inline != null) {
+                cleanName(inline.groupValues[1])?.let { return it }
+            }
+
+            // PhonePe may label the legal/bank account holder name this way.
+            val bankingName = Regex("(?i)^banking name\\s*:\\s*(.{3,})$")
+                .matchEntire(current)
+            if (bankingName != null) {
+                cleanName(bankingName.groupValues[1])?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun cleanName(raw: String): String? {
+        val value = raw.trim().replace(Regex("\\s+"), " ").trim(':', '-', ' ')
+        if (value.length !in 3..70) return null
+        if (value.any { it.isDigit() }) return null
+        val lower = value.lowercase(Locale.ROOT)
+        val blocked = listOf(
+            "payment", "amount", "enter", "continue", "cancel", "phonepe",
+            "upi pin", "bank account", "available balance", "confirm",
+            "payment successful", "view details", "share receipt", "split expense"
+        )
+        if (blocked.any { lower.contains(it) }) return null
+        if (value.count { it.isLetter() } < 3) return null
+        return value
+    }
+
+    private fun saveSuccessfulReceipt(
+        receiptAmount: Long?,
+        receiptName: String?,
+        maskedSuffix: String?
+    ) {
+        val capturedAt = prefs.getLong(KEY_CAPTURED_AT, 0L)
+        val fresh = capturedAt > 0L &&
+            System.currentTimeMillis() - capturedAt <= MAX_PENDING_AGE_MS
+
+        val pendingPhone = prefs.getString(KEY_PHONE, null)
+        val pendingName = prefs.getString(KEY_NAME, null)
+        val token = prefs.getString(KEY_TOKEN, null)
+
+        val finalName = receiptName ?: pendingName
+        val phoneMatchesReceipt = maskedSuffix.isNullOrBlank() ||
+            (!pendingPhone.isNullOrBlank() && pendingPhone.endsWith(maskedSuffix))
+
+        if (fresh &&
+            !pendingPhone.isNullOrBlank() &&
+            !finalName.isNullOrBlank() &&
+            phoneMatchesReceipt &&
+            receiptAmount != null && receiptAmount > 0L &&
+            !token.isNullOrBlank()
+        ) {
+            val tx = Transaction(
+                person = finalName,
+                phoneNumber = pendingPhone,
+                amountPaise = receiptAmount,
+                type = "Debit",
+                app = "PhonePe",
+                date = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()),
+                note = "Live captured from PhonePe successful receipt"
+            )
+            TransactionDb(this).use { db -> db.insertCaptured(tx, token) }
+        }
+
+        // Always clear this attempt after a success receipt so old details
+        // cannot be reused for a later payment.
+        clearPending()
+    }
+
+    private fun clearPending() {
+        prefs.edit().clear().apply()
     }
 
     override fun onInterrupt() = Unit
 
     companion object {
         private const val PHONEPE_PACKAGE = "com.phonepe.app"
-        private const val CACHE_PREFS = "phonepe_three_screen_cache"
-        private const val DIAG_PREFS = "phonepe_capture_diagnostics"
-        private const val KEY_DIAG_LOG = "diagnostic_log"
         private const val KEY_PHONE = "phone"
-        private const val KEY_RECIPIENT_NAME = "recipient_name"
-        private const val KEY_BANKING_NAME = "banking_name"
-        private const val KEY_COMPOSER_AMOUNT = "composer_amount_paise"
-        private const val KEY_STARTED_AT = "session_started_at"
-        private const val KEY_SESSION_ID = "session_id"
-        private const val SESSION_TTL_MS = 5 * 60 * 1000L
+        private const val KEY_NAME = "name"
+        private const val KEY_TYPED_AMOUNT = "typed_amount_paise"
+        private const val KEY_TOKEN = "capture_token"
+        private const val KEY_CAPTURED_AT = "captured_at"
+        private const val MAX_PENDING_AGE_MS = 15 * 60 * 1000L
 
-        private val NON_NAME_LABELS = listOf(
-            "contacts", "payment", "amount", "enter amount", "transfer money to",
-            "banking name", "phonepe", "upi", "pay", "continue", "cancel",
-            "payment successful", "view details", "share receipt", "split expense"
+        private val PHONE_LABELS = listOf("mobile", "phone", "number", "pay to", "recipient")
+        private val SUCCESS_TERMS = listOf(
+            "payment successful",
+            "paid successfully",
+            "transaction successful",
+            "payment completed",
+            "successfully paid",
+            "sent successfully"
         )
-        private val SUCCESS_TERMS = listOf("payment successful", "paid successfully", "transaction successful")
-        private val FAILURE_TERMS = listOf("payment failed", "transaction failed", "payment declined", "payment cancelled", "payment canceled")
-        private val PIN_OTP_TERMS = listOf("upi pin", "enter pin", "enter your pin", "enter otp", "one time password", "verification code")
+        private val FAILURE_TERMS = listOf(
+            "payment failed",
+            "transaction failed",
+            "payment declined",
+            "payment cancelled",
+            "payment canceled"
+        )
+        private val PIN_OTP_TERMS = listOf(
+            "upi pin", "enter pin", "enter your pin", "enter otp",
+            "one time password", "verification code"
+        )
     }
 }

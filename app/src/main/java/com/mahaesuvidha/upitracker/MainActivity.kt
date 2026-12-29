@@ -1,6 +1,11 @@
 package com.mahaesuvidha.upitracker
 
 import android.app.Activity
+import android.media.projection.MediaProjectionManager
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.IntentFilter
+import android.os.Build
 import android.app.AlertDialog
 import android.app.DatePickerDialog
 import android.content.Intent
@@ -31,12 +36,27 @@ class MainActivity : Activity() {
     private lateinit var appFilter: Spinner
     private lateinit var liveCaptureButton: Button
     private val currency = NumberFormat.getCurrencyInstance(Locale("en", "IN"))
+    private val ocrStatusReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val screen = intent?.getStringExtra("screen") ?: return
+            val lines = intent.getIntExtra("line_count", 0)
+            Toast.makeText(this@MainActivity, "OCR detected: $screen ($lines lines)", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         db = TransactionDb(this)
         buildScreen()
         refresh()
+        val filter = IntentFilter(PhonePeOcrCaptureService.ACTION_OCR_STATUS)
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(ocrStatusReceiver, filter, RECEIVER_NOT_EXPORTED)
+        else @Suppress("DEPRECATION") registerReceiver(ocrStatusReceiver, filter)
+    }
+
+    override fun onDestroy() {
+        try { unregisterReceiver(ocrStatusReceiver) } catch (_: Exception) { }
+        super.onDestroy()
     }
 
     override fun onResume() {
@@ -131,16 +151,28 @@ class MainActivity : Activity() {
             }
         }
         controls.addView(liveCaptureButton, LinearLayout.LayoutParams(-1, dp(48)))
-
-        val diagnosticsButton = Button(this).apply {
-            text = "View Capture Diagnostics"
+        val ocrButton = Button(this).apply {
+            text = "Start PhonePe OCR Prototype"
             isAllCaps = false
-            setOnClickListener { showCaptureDiagnostics() }
+            setOnClickListener {
+                val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                @Suppress("DEPRECATION")
+                startActivityForResult(manager.createScreenCaptureIntent(), 7320)
+            }
         }
-        controls.addView(diagnosticsButton, LinearLayout.LayoutParams(-1, dp(44)))
+        controls.addView(ocrButton, LinearLayout.LayoutParams(-1, dp(48)))
+        val stopOcr = Button(this).apply {
+            text = "Stop OCR Prototype"
+            isAllCaps = false
+            setOnClickListener {
+                stopService(Intent(this@MainActivity, PhonePeOcrCaptureService::class.java))
+                Toast.makeText(this@MainActivity, "OCR prototype stopped", Toast.LENGTH_SHORT).show()
+            }
+        }
+        controls.addView(stopOcr, LinearLayout.LayoutParams(-1, dp(44)))
         controls.addView(
             label(
-                "Three-screen capture: recipient mobile/name → banking name/amount → green Payment Successful. Saves only after amount verification.",
+                "Auto-save happens only after a PhonePe success screen and only when name, mobile and amount are all detected.",
                 11, Color.DKGRAY, false
             )
         )
@@ -207,22 +239,6 @@ class MainActivity : Activity() {
         liveCaptureButton.setBackgroundColor(
             if (enabled) Color.rgb(35, 125, 78) else Color.rgb(43, 112, 83)
         )
-    }
-
-    private fun showCaptureDiagnostics() {
-        val log = getSharedPreferences("phonepe_capture_diagnostics", MODE_PRIVATE)
-            .getString("diagnostic_log", "No capture events recorded yet.")
-            ?: "No capture events recorded yet."
-        AlertDialog.Builder(this)
-            .setTitle("PhonePe 3-Screen Capture Diagnostics")
-            .setMessage(log)
-            .setPositiveButton("OK", null)
-            .setNeutralButton("Copy Log") { _, _ ->
-                val clipboard = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("PhonePe capture diagnostics", log))
-                Toast.makeText(this, "Diagnostic log copied", Toast.LENGTH_SHORT).show()
-            }
-            .show()
     }
 
     private fun showAddDialog() {
@@ -393,7 +409,14 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Android API; retained for broad device compatibility")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == 410 && resultCode == RESULT_OK) data?.data?.let { exportCsv(it) }
+        if (requestCode == 7320 && resultCode == RESULT_OK && data != null) {
+            val serviceIntent = Intent(this, PhonePeOcrCaptureService::class.java).apply {
+                putExtra(PhonePeOcrCaptureService.EXTRA_RESULT_CODE, resultCode)
+                putExtra(PhonePeOcrCaptureService.EXTRA_DATA, data)
+            }
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(serviceIntent) else startService(serviceIntent)
+            Toast.makeText(this, "Screen capture permission granted. Open PhonePe to test OCR.", Toast.LENGTH_LONG).show()
+        } else if (requestCode == 410 && resultCode == RESULT_OK) data?.data?.let { exportCsv(it) }
     }
 
     private fun exportCsv(uri: Uri) {
