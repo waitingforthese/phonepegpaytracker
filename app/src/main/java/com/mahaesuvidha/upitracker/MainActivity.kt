@@ -43,7 +43,14 @@ class MainActivity : Activity() {
         val component = ComponentName(this, PhonePeCaptureService::class.java)
         val enabled = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES).orEmpty()
             .split(':').any { ComponentName.unflattenFromString(it.trim()) == component }
-        captureButton.text = if (enabled) "✓ PhonePe Capture Enabled" else "Enable PhonePe Capture"
+        val heartbeat = getSharedPreferences("capture_service_status", MODE_PRIVATE)
+            .getLong("last_heartbeat_ms", 0L)
+        val recentlyActive = heartbeat > 0L && System.currentTimeMillis() - heartbeat < 120_000L
+        captureButton.text = when {
+            !enabled -> "Enable PhonePe Capture"
+            recentlyActive -> "✓ PhonePe Capture Active"
+            else -> "PhonePe Capture Enabled • Check service"
+        }
     }
 
     private fun refresh() {

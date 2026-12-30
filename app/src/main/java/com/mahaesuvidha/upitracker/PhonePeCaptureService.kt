@@ -10,7 +10,16 @@ import java.util.Locale
 class PhonePeCaptureService : AccessibilityService() {
     private val prefs by lazy { getSharedPreferences("capture_session", MODE_PRIVATE) }
 
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        getSharedPreferences(STATUS_PREFS, MODE_PRIVATE).edit()
+            .putLong(KEY_LAST_HEARTBEAT, System.currentTimeMillis())
+            .apply()
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        getSharedPreferences(STATUS_PREFS, MODE_PRIVATE).edit()
+            .putLong(KEY_LAST_HEARTBEAT, System.currentTimeMillis()).apply()
         if (event == null || event.packageName?.toString() != PHONEPE_PACKAGE) return
         val root = rootInActiveWindow ?: return
         val lines = mutableListOf<String>()
@@ -59,19 +68,25 @@ class PhonePeCaptureService : AccessibilityService() {
     }
 
     private fun findName(lines: List<String>): String? {
-        val labels = listOf("pay to", "send to", "recipient", "banking name", "to:")
+        // Search-result/contact layouts usually place a name close to its mobile number.
+        val phoneIndexes = lines.indices.filter { findPhone(listOf(lines[it])) != null }
+        for (phoneIndex in phoneIndexes) {
+            for (distance in 1..3) {
+                val index = phoneIndex - distance
+                if (index >= 0) cleanName(lines[index])?.let { return it }
+            }
+            for (distance in 1..2) {
+                val index = phoneIndex + distance
+                if (index < lines.size) cleanName(lines[index])?.let { return it }
+            }
+        }
+        val labels = listOf("pay to", "send to", "recipient", "banking name", "to:", "contact:")
         for (i in lines.indices) {
             val line = lines[i].trim()
             val lower = line.lowercase(Locale.ROOT)
-            if (labels.any { lower.startsWith(it) }) {
-                val candidate = line.substringAfter(':', line.substringAfter("to", "")).trim(' ', ':', '-')
-                cleanName(candidate)?.let { return it }
-                if (i + 1 < lines.size) cleanName(lines[i + 1])?.let { return it }
-            }
-        }
-        // Common contact screen layout: a standalone name near a mobile number.
-        for (i in lines.indices) {
-            if (findPhone(listOf(lines[i])) != null && i > 0) cleanName(lines[i - 1])?.let { return it }
+            val label = labels.firstOrNull { lower.startsWith(it) } ?: continue
+            cleanName(line.removePrefix(label).trim(' ', ':', '-'))?.let { return it }
+            if (i + 1 < lines.size) cleanName(lines[i + 1])?.let { return it }
         }
         return null
     }
@@ -80,7 +95,10 @@ class PhonePeCaptureService : AccessibilityService() {
         val value = raw.replace(Regex("\\s+"), " ").trim(' ', ':', '-')
         if (value.length !in 2..70 || value.any { it.isDigit() }) return null
         val lower = value.lowercase(Locale.ROOT)
-        if (listOf("phonepe", "payment", "amount", "continue", "cancel", "successful", "failed", "upi pin").any { lower.contains(it) }) return null
+        val blocked = listOf("phonepe", "payment", "amount", "continue", "cancel", "successful",
+            "failed", "upi pin", "all contacts", "search", "recent", "contacts", "see all",
+            "enter mobile", "mobile number", "scan any", "bank account", "history")
+        if (blocked.any { lower == it || lower.contains(it) }) return null
         return value.takeIf { it.any(Char::isLetter) }
     }
 
@@ -101,6 +119,8 @@ class PhonePeCaptureService : AccessibilityService() {
         private const val KEY_PHONE = "mobile"
         private const val KEY_NAME = "name"
         private const val KEY_LAST_TOKEN = "last_saved_token"
+        private const val STATUS_PREFS = "capture_service_status"
+        private const val KEY_LAST_HEARTBEAT = "last_heartbeat_ms"
         private val THIRD_SCREEN_TERMS = listOf("payment successful", "payment failed", "transaction successful", "payment completed", "paid successfully", "payment declined", "payment cancelled", "payment canceled", "view receipt", "share receipt")
         private val CREDENTIAL_TERMS = listOf("upi pin", "enter pin", "enter otp", "verification code", "one time password")
     }

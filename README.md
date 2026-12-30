@@ -1,23 +1,29 @@
-# Maha UPI Tracker – Fresh Capture Build
+# Maha UPI Tracker – Fresh 3 Fields
 
 Package: `com.mahaesuvidha.upitracker`
 
-## Scope
-- Reads PhonePe Accessibility text only; it does not click controls or initiate payments.
-- Caches Mobile Number and Name from the first recipient/contact screen.
-- Reads Amount from the next transfer/composer screen and saves one local record.
-- Does not process receipt/result screens (successful, failed, cancelled, etc.). The record is saved before the later payment outcome screen, so the outcome does not control saving.
-- The SQLite `transactions` table has exactly three declared columns: `mobile_number`, `name`, and `amount_paise`. SQLite's implicit `rowid` is used internally for listing/deleting and is not an additional declared field.
-- No transaction ID, UTR, status, date, payment source, note, or other transaction data is stored.
+## Saved data
+Only these three transaction fields are stored:
+- Mobile Number
+- Name
+- Amount
 
-## Setup
-1. Open this project in Android Studio and allow Gradle sync.
-2. Build and install the app.
-3. Open Android Settings → Accessibility → Installed/Downloaded apps → Maha UPI Tracker and enable its service.
-4. Return to the app. The button should show `PhonePe Capture Enabled`.
+No payment status, UTR, transaction ID, date, note, or payment outcome is stored.
 
-## Important limitations
-- Capture depends on text exposed by PhonePe to Android Accessibility. If PhonePe hides a field or changes its screen layout, that field may not be detected.
-- The first-two-screen classification is heuristic: the service stores a phone/name pair when found, then saves when a currency amount appears. Test with a non-sensitive low-value workflow before operational use.
-- The schema upgrade resets the older database because the new requirement excludes all old columns. Existing records from the earlier schema are not retained.
-- This source was reviewed and rewritten, but an Android build/device test could not be run in this environment because Gradle/Android SDK tooling is unavailable here.
+## Capture behaviour
+- Reads PhonePe Accessibility text only.
+- Uses nearby text around a mobile number to identify contact/search-result names.
+- Rejects common interface labels such as `ALL CONTACTS`, `Search`, and `Recent` as names.
+- Stores a record when mobile number, name, and amount are available.
+- Ignores configured receipt/result screen terms and credential-related screens.
+
+## Accessibility service reliability
+Android controls whether an Accessibility Service remains enabled. An app cannot silently re-enable its own Accessibility Service after Android or the user turns it off. If the service switches off:
+1. Open Android Settings > Accessibility > Downloaded/Installed apps > Maha UPI Tracker.
+2. Enable the service again.
+3. On Vivo devices, also check Settings > Battery > Background power consumption / App battery management and allow background operation for Maha UPI Tracker. Menu names vary by Funtouch OS version.
+
+The app's button now distinguishes a recently active service heartbeat from a service that is merely marked enabled. This is diagnostic only; it does not force-start or bypass Android settings.
+
+## Build
+Open the project root in Android Studio, sync Gradle, then Build > Make Project.
