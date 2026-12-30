@@ -1,31 +1,23 @@
-# Maha UPI Tracker
+# Maha UPI Tracker – Fresh Capture Build
 
-A local-first Android application for manually recording UPI and other payment transactions.
+Package: `com.mahaesuvidha.upitracker`
 
-## Features
-- Record Credit and Debit transactions.
-- Select PhonePe, Google Pay, Other UPI, Cash or Bank as the source.
-- Store transaction date, person/business, amount and optional note.
-- Search by name, note or date; filter by payment source.
-- Credit/debit summary totals.
-- Tap a transaction to view details or delete it.
-- Export all records to CSV using Android's document picker.
-- SQLite storage on the device; no account, server or network permission required.
+## Scope
+- Reads PhonePe Accessibility text only; it does not click controls or initiate payments.
+- Caches Mobile Number and Name from the first recipient/contact screen.
+- Reads Amount from the next transfer/composer screen and saves one local record.
+- Does not process receipt/result screens (successful, failed, cancelled, etc.). The record is saved before the later payment outcome screen, so the outcome does not control saving.
+- The SQLite `transactions` table has exactly three declared columns: `mobile_number`, `name`, and `amount_paise`. SQLite's implicit `rowid` is used internally for listing/deleting and is not an additional declared field.
+- No transaction ID, UTR, status, date, payment source, note, or other transaction data is stored.
 
-## Important scope
-The app does not connect to PhonePe or Google Pay and cannot import their private transaction histories. All records are entered by the user. No SMS, Call Log, Accessibility or notification permissions are requested. The database is local to the app and is removed if app data is cleared or the app is uninstalled (unless separately backed up by the user).
+## Setup
+1. Open this project in Android Studio and allow Gradle sync.
+2. Build and install the app.
+3. Open Android Settings → Accessibility → Installed/Downloaded apps → Maha UPI Tracker and enable its service.
+4. Return to the app. The button should show `PhonePe Capture Enabled`.
 
-## Build in Android Studio
-1. Install Android Studio with Android SDK Platform 35 and JDK 17.
-2. Open this project folder (`MahaUPITracker`).
-3. Allow Gradle sync to finish.
-4. Select **Build > Build Bundle(s) / APK(s) > Build APK(s)**.
-5. The debug APK is generated at `app/build/outputs/apk/debug/app-debug.apk`.
-
-The project uses Android Gradle Plugin 8.7.3, Kotlin 2.0.21, compile/target SDK 35 and minimum SDK 23.
-
-## GitHub Actions
-Push this folder to a GitHub repository. The workflow at `.github/workflows/android.yml` builds a debug APK on pushes to `main`/`master`, pull requests, and manual workflow dispatch. Download the artifact named `Maha-UPI-Tracker-debug-apk` from the completed Actions run.
-
-## Package
-`com.mahaesuvidha.upitracker`
+## Important limitations
+- Capture depends on text exposed by PhonePe to Android Accessibility. If PhonePe hides a field or changes its screen layout, that field may not be detected.
+- The first-two-screen classification is heuristic: the service stores a phone/name pair when found, then saves when a currency amount appears. Test with a non-sensitive low-value workflow before operational use.
+- The schema upgrade resets the older database because the new requirement excludes all old columns. Existing records from the earlier schema are not retained.
+- This source was reviewed and rewritten, but an Android build/device test could not be run in this environment because Gradle/Android SDK tooling is unavailable here.
