@@ -22,7 +22,7 @@ class MainActivity : Activity() {
     private var lastObservedEnabled: Boolean? = null
     private val diagnosticPoll = object : Runnable {
         override fun run() {
-            val enabled = isCaptureEnabled()
+            val enabled = isPhonePeCaptureEnabled()
             val previous = lastObservedEnabled
             if (previous == null) {
                 lastObservedEnabled = enabled
@@ -52,10 +52,10 @@ class MainActivity : Activity() {
         captureButton = Button(this).apply {
             isAllCaps = false
             setOnClickListener {
-                if (isCaptureEnabled()) {
+                if (isPhonePeCaptureEnabled()) {
                     Toast.makeText(this@MainActivity, "PhonePe Capture is already enabled.", Toast.LENGTH_SHORT).show()
                 } else {
-                    startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    openAccessibilitySettings()
                 }
             }
         }
@@ -80,7 +80,7 @@ class MainActivity : Activity() {
         if (::list.isInitialized) {
             refresh()
             updateCaptureButton()
-            lastObservedEnabled = isCaptureEnabled()
+            lastObservedEnabled = isPhonePeCaptureEnabled()
             CaptureDiagnostics.record(this, "APP_RESUMED: Accessibility enabled=$lastObservedEnabled")
             diagnosticHandler.removeCallbacks(diagnosticPoll)
             diagnosticHandler.post(diagnosticPoll)
@@ -132,18 +132,37 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun isCaptureEnabled(): Boolean {
-        val component = ComponentName(this, PhonePeCaptureService::class.java)
-        return Settings.Secure.getString(
+    private fun openAccessibilitySettings() {
+        try {
+            val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+            startActivity(intent)
+        } catch (e: Exception) {
+            Toast.makeText(
+                this,
+                "Accessibility Settings उघडता आल्या नाहीत",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    private fun isPhonePeCaptureEnabled(): Boolean {
+        val expected = ComponentName(
+            this,
+            PhonePeCaptureService::class.java
+        )
+
+        val enabledServices = Settings.Secure.getString(
             contentResolver,
             Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-        ).orEmpty().split(':').any {
-            ComponentName.unflattenFromString(it.trim()) == component
+        ) ?: return false
+
+        return enabledServices.split(':').any {
+            ComponentName.unflattenFromString(it.trim()) == expected
         }
     }
 
     private fun updateCaptureButton() {
-        val enabled = isCaptureEnabled()
+        val enabled = isPhonePeCaptureEnabled()
         val heartbeat = getSharedPreferences("capture_service_status", MODE_PRIVATE)
             .getLong("last_heartbeat_ms", 0L)
         val recentlyActive = heartbeat > 0L && System.currentTimeMillis() - heartbeat < 120_000L
