@@ -12,6 +12,7 @@ class PhonePeCaptureService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        CaptureDiagnostics.record(this, "SERVICE_CONNECTED: Android called onServiceConnected()")
         getSharedPreferences(STATUS_PREFS, MODE_PRIVATE).edit()
             .putLong(KEY_LAST_HEARTBEAT, System.currentTimeMillis())
             .apply()
@@ -155,7 +156,19 @@ class PhonePeCaptureService : AccessibilityService() {
         return candidates.lastOrNull()
     }
 
-    override fun onInterrupt() = Unit
+    override fun onInterrupt() {
+        CaptureDiagnostics.record(this, "SERVICE_INTERRUPTED: Android called onInterrupt()")
+    }
+
+    override fun onUnbind(intent: android.content.Intent?): Boolean {
+        CaptureDiagnostics.record(this, "SERVICE_UNBOUND: Android called onUnbind()")
+        return super.onUnbind(intent)
+    }
+
+    override fun onDestroy() {
+        CaptureDiagnostics.record(this, "SERVICE_DESTROYED: Android called onDestroy()")
+        super.onDestroy()
+    }
 
     companion object {
         private const val PHONEPE_PACKAGE = "com.phonepe.app"

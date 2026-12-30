@@ -53,3 +53,9 @@ The main-screen button now checks Android's enabled Accessibility Services list 
 - Search-result name parsing checks the last mobile-number occurrence first, which is typically the contact row rather than the search input.
 - Amount parsing now selects the last currency value in Accessibility traversal order, to avoid taking an older ₹1 bubble displayed above the amount-entry field. This is still dependent on the PhonePe Accessibility tree order; verify on device.
 - Android Accessibility permission is controlled by Android/Vivo. The app cannot grant or retain that permission if the OS turns it off or resets it after reinstall/update. The in-app button only opens Settings when the service is not enabled.
+
+
+## Accessibility diagnostics button (V8)
+The app includes an `Accessibility Logs` button. It records timestamped app observations and service lifecycle callbacks (`onServiceConnected`, `onInterrupt`, `onUnbind`, `onDestroy`), plus observed changes to Android's enabled-accessibility-services setting while the app is foregrounded (2-second polling). Logs are stored privately in app storage and can be viewed, cleared, or exported as a text file.
+
+Important platform limitation: Android does not tell an ordinary app which other app/person/system component changed the secure Accessibility setting, nor does it provide a reliable reason code. Therefore the log can show when the app observed the service enabled/disabled and whether Android invoked lifecycle callbacks, but it cannot conclusively name the actor or cause. If the toggle is switched off while Maha UPI Tracker is not running, the next app open records the current OFF state but cannot reconstruct the exact time/actor.

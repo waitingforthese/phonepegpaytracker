@@ -5,6 +5,8 @@ import android.content.ComponentName
 import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.view.Gravity
 import android.widget.*
@@ -16,6 +18,27 @@ class MainActivity : Activity() {
     private lateinit var list: LinearLayout
     private lateinit var captureButton: Button
     private val currency = NumberFormat.getCurrencyInstance(Locale("en", "IN"))
+    private val diagnosticHandler = Handler(Looper.getMainLooper())
+    private var lastObservedEnabled: Boolean? = null
+    private val diagnosticPoll = object : Runnable {
+        override fun run() {
+            val enabled = isCaptureEnabled()
+            val previous = lastObservedEnabled
+            if (previous == null) {
+                lastObservedEnabled = enabled
+                CaptureDiagnostics.record(this@MainActivity, "APP_OPEN: Accessibility enabled=$enabled")
+            } else if (previous != enabled) {
+                lastObservedEnabled = enabled
+                CaptureDiagnostics.record(
+                    this@MainActivity,
+                    if (enabled) "ACCESSIBILITY_ENABLED: observed ON in Android secure settings"
+                    else "ACCESSIBILITY_DISABLED: observed OFF in Android secure settings while app was foreground"
+                )
+                updateCaptureButton()
+            }
+            diagnosticHandler.postDelayed(this, 2000L)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -37,6 +60,12 @@ class MainActivity : Activity() {
             }
         }
         root.addView(captureButton)
+        val logButton = Button(this).apply {
+            text = "Accessibility Logs"
+            isAllCaps = false
+            setOnClickListener { showDiagnosticLogs() }
+        }
+        root.addView(logButton)
         val scroll = ScrollView(this)
         list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(16,12,16,16) }
         scroll.addView(list)
@@ -46,7 +75,62 @@ class MainActivity : Activity() {
         updateCaptureButton()
     }
 
-    override fun onResume() { super.onResume(); if (::list.isInitialized) { refresh(); updateCaptureButton() } }
+    override fun onResume() {
+        super.onResume()
+        if (::list.isInitialized) {
+            refresh()
+            updateCaptureButton()
+            lastObservedEnabled = isCaptureEnabled()
+            CaptureDiagnostics.record(this, "APP_RESUMED: Accessibility enabled=$lastObservedEnabled")
+            diagnosticHandler.removeCallbacks(diagnosticPoll)
+            diagnosticHandler.post(diagnosticPoll)
+        }
+    }
+
+    override fun onPause() {
+        diagnosticHandler.removeCallbacks(diagnosticPoll)
+        super.onPause()
+    }
+
+    private fun showDiagnosticLogs() {
+        val message = CaptureDiagnostics.read(this)
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Accessibility Diagnostics")
+            .setMessage(message.takeLast(12000))
+            .setPositiveButton("Share / Export") { _, _ -> exportDiagnosticLogs() }
+            .setNeutralButton("Clear Logs") { _, _ ->
+                CaptureDiagnostics.clear(this)
+                Toast.makeText(this, "Logs cleared", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun exportDiagnosticLogs() {
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TITLE, "maha_upi_accessibility_log.txt")
+        }
+        @Suppress("DEPRECATION")
+        startActivityForResult(intent, 811)
+    }
+
+    @Deprecated("Deprecated by Android; retained for simple log export")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 811 && resultCode == RESULT_OK) {
+            val uri = data?.data ?: return
+            try {
+                contentResolver.openOutputStream(uri)?.bufferedWriter()?.use {
+                    it.write(CaptureDiagnostics.read(this))
+                }
+                Toast.makeText(this, "Log exported", Toast.LENGTH_LONG).show()
+            } catch (e: Exception) {
+                Toast.makeText(this, "Export failed: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
 
     private fun isCaptureEnabled(): Boolean {
         val component = ComponentName(this, PhonePeCaptureService::class.java)
