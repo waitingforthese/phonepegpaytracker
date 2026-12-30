@@ -406,8 +406,8 @@ class MainActivity : Activity() {
         }
     }
 
-@Deprecated("Deprecated in Android API; retained for broad device compatibility")
-override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+    @Deprecated("Deprecated in Android API; retained for broad device compatibility")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
     super.onActivityResult(requestCode, resultCode, data)
 
     if (requestCode == 7320) {
@@ -469,4 +469,44 @@ override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) 
             if (bold) setTypeface(typeface, Typeface.BOLD)
             setPadding(0, dp(3), 0, dp(3))
         }
+    private fun exportCsv(uri: Uri) {
+    try {
+        contentResolver.openOutputStream(uri)?.use { stream ->
+            OutputStreamWriter(stream, Charsets.UTF_8).use { writer ->
+
+                writer.write("Date,Name,Mobile No,Type,Amount,Payment Source,Note\n")
+
+                db.all().asReversed().forEach { tx ->
+
+                    val cols = listOf(
+                        tx.date,
+                        tx.person,
+                        tx.phoneNumber,
+                        tx.type,
+                        BigDecimal(tx.amountPaise)
+                            .movePointLeft(2)
+                            .toPlainString(),
+                        tx.app,
+                        tx.note
+                    )
+
+                    writer.write(
+                        cols.joinToString(",") {
+                            "\"${it.replace("\"", "\"\"")}\""
+                        } + "\n"
+                    )
+                }
+            }
+        }
+
+        Toast.makeText(this, "CSV exported", Toast.LENGTH_LONG).show()
+
+    } catch (e: Exception) {
+        Toast.makeText(
+            this,
+            "Export failed: ${e.localizedMessage}",
+            Toast.LENGTH_LONG
+        ).show()
+    }
+}
 }
