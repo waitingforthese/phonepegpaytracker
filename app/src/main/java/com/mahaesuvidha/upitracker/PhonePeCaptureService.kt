@@ -48,11 +48,11 @@ class PhonePeCaptureService : AccessibilityService() {
         val phone = prefs.getString(KEY_PHONE, null).orEmpty()
         if (!phone.matches(Regex("[6-9][0-9]{9}"))) return
 
-        val bankingNameIndex = findBankingNameIndex(lines) ?: return
-        val bankingName = findBankingName(lines, bankingNameIndex) ?: return
-        // Amount must occur AFTER the Banking Name value in Accessibility text order.
-        // Amounts elsewhere on the screen (e.g. unrelated balances) are ignored.
-        val amount = findAmountBelowBankingName(lines, bankingNameIndex) ?: return
+        val bankingName = findBankingNameWithValueIndex(lines) ?: return
+        // Start searching strictly AFTER the Banking Name VALUE node, not merely
+        // after the "Banking name:" label. This prevents a currency value above
+        // or alongside the name label from being selected accidentally.
+        val amount = findAmountBelowBankingName(lines, bankingName.valueIndex) ?: return
         if (amount <= 0L) return
 
         // One save per Screen-1 -> Screen-2 session. Clearing the session prevents
@@ -82,20 +82,24 @@ class PhonePeCaptureService : AccessibilityService() {
         return null
     }
 
-    /** Index of the explicit Banking name label in the Accessibility text sequence. */
-    private fun findBankingNameIndex(lines: List<String>): Int? {
-        return lines.indexOfFirst { line ->
-            Regex("^banking\\s*name\\s*:?\\s*.*$", RegexOption.IGNORE_CASE).matches(line.trim())
-        }.takeIf { it >= 0 }
-    }
+    /** Find the Banking Name and the Accessibility text index containing its value. */
+    private data class BankingNameValue(val name: String, val valueIndex: Int)
 
-    /** Extract Banking Name from the label's inline value or the next text node. */
-    private fun findBankingName(lines: List<String>, labelIndex: Int): String? {
+    private fun findBankingNameWithValueIndex(lines: List<String>): BankingNameValue? {
+        val labelIndex = lines.indexOfFirst { line ->
+            Regex("^banking\\s*name\\s*:?\\s*.*$", RegexOption.IGNORE_CASE).matches(line.trim())
+        }
+        if (labelIndex < 0) return null
+
         val label = lines[labelIndex].trim()
         val inline = Regex("^banking\\s*name\\s*:?\\s*(.*)$", RegexOption.IGNORE_CASE)
             .find(label)?.groupValues?.get(1).orEmpty()
-        cleanName(inline)?.let { return it }
-        if (labelIndex + 1 < lines.size) cleanName(lines[labelIndex + 1])?.let { return it }
+        cleanName(inline)?.let { return BankingNameValue(it, labelIndex) }
+
+        for (i in (labelIndex + 1) until lines.size) {
+            val candidate = cleanName(lines[i]) ?: continue
+            return BankingNameValue(candidate, i)
+        }
         return null
     }
 
