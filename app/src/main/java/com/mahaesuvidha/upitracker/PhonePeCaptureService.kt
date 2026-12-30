@@ -57,7 +57,7 @@ class PhonePeCaptureService : AccessibilityService() {
 
         // One save per Screen-1 -> Screen-2 session. Clearing the session prevents
         // repeated accessibility events from inserting the same screen repeatedly.
-        val inserted = TransactionDb(this).use { it.insert(phone, bankingName, amount) }
+        val inserted = TransactionDb(this).use { it.insert(phone, bankingName.value, amount) }
         if (inserted > 0) {
             prefs.edit().clear().apply()
         }
