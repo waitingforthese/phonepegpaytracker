@@ -27,3 +27,18 @@ The app's button now distinguishes a recently active service heartbeat from a se
 
 ## Build
 Open the project root in Android Studio, sync Gradle, then Build > Make Project.
+
+
+## Fixed PhonePe capture zones (semantic anchors)
+The two supplied reference screenshots define these capture areas:
+- Zone A — Search/contact screen: read the mobile number in the top search field and the matching contact name + displayed mobile number in the result row.
+- Zone B — Transfer screen: read the complete value following `Banking name:` and the amount shown in the amount-entry row.
+- Values are identified using visible text labels and nearby Accessibility nodes, not hard-coded pixel coordinates. This is intentional: screen resolution, font scale, and device layout can change, while absolute coordinates would become unreliable.
+
+
+## Zone B wrapped-name handling
+The `Banking name:` value is assembled across adjacent Accessibility text nodes when PhonePe wraps the beneficiary name. For the supplied example, `SNEHA RAHUL JAGTAP` + `PATIL` is treated as one complete name. The amount is read separately from the ₹ amount field. This uses semantic text nodes rather than screen coordinates.
+
+
+## Immediate session close
+After the first screen is recognized, the app temporarily stores the mobile number. On the second screen it captures the complete Banking Name and amount. As soon as all three values are available and the local database insert succeeds, it clears temporary values and marks the PhonePe capture session inactive. Further PhonePe events are ignored until a new first-screen search result (`Select contact to pay` / `New Mobile Number` with a valid mobile number) is detected. The Android Accessibility service remains enabled so a future capture can start without asking the user to re-enable it.

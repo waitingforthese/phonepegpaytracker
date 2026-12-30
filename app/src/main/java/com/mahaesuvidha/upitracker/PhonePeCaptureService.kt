@@ -18,38 +18,54 @@ class PhonePeCaptureService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        getSharedPreferences(STATUS_PREFS, MODE_PRIVATE).edit()
-            .putLong(KEY_LAST_HEARTBEAT, System.currentTimeMillis()).apply()
         if (event == null || event.packageName?.toString() != PHONEPE_PACKAGE) return
+
+        // Once a record is saved, ignore all further PhonePe content until a new
+        // first-screen search result is detected. This ends the capture session
+        // without disabling Android's Accessibility service itself.
         val root = rootInActiveWindow ?: return
         val lines = mutableListOf<String>()
         collectText(root, lines)
-        val clean = lines.map { it.replace(Regex("\\s+"), " ").trim() }.filter { it.isNotBlank() }.distinct()
+        val clean = lines.map { it.replace(Regex("\\s+"), " ").trim() }
+            .filter { it.isNotBlank() }.distinct()
         if (clean.isEmpty()) return
-        val allText = clean.joinToString(" ").lowercase(Locale.ROOT)
 
-        // The third/receipt/result screen is intentionally ignored in its entirety.
+        val allText = clean.joinToString(" ").lowercase(Locale.ROOT)
         if (THIRD_SCREEN_TERMS.any { allText.contains(it) }) return
-        // Never inspect or retain credentials.
         if (CREDENTIAL_TERMS.any { allText.contains(it) }) return
 
         val phone = findPhone(clean)
+        val isFirstScreen = FIRST_SCREEN_TERMS.any { allText.contains(it) } && !phone.isNullOrBlank()
+        val sessionActive = prefs.getBoolean(KEY_SESSION_ACTIVE, false)
+
+        if (!sessionActive) {
+            if (!isFirstScreen) return
+            prefs.edit()
+                .putBoolean(KEY_SESSION_ACTIVE, true)
+                .putString(KEY_PHONE, phone)
+                .remove(KEY_NAME)
+                .apply()
+        } else if (!phone.isNullOrBlank()) {
+            prefs.edit().putString(KEY_PHONE, phone).apply()
+        }
+
         val name = findName(clean)
         val amount = findAmount(clean)
-
-        // Screen 1: cache only name/mobile. Screen 2: add amount and save once.
-        if (!phone.isNullOrBlank()) prefs.edit().putString(KEY_PHONE, phone).apply()
         if (!name.isNullOrBlank()) prefs.edit().putString(KEY_NAME, name).apply()
+
         if (amount != null && amount > 0L) {
             val savedPhone = prefs.getString(KEY_PHONE, null).orEmpty()
             val savedName = prefs.getString(KEY_NAME, null).orEmpty()
             if (savedPhone.matches(Regex("[6-9][0-9]{9}")) && savedName.isNotBlank()) {
-                val token = "${savedPhone}_${savedName}_${amount}"
-                if (prefs.getString(KEY_LAST_TOKEN, "") != token) {
-                    val inserted = TransactionDb(this).use { it.insert(savedPhone, savedName, amount) }
-                    if (inserted > 0) prefs.edit().putString(KEY_LAST_TOKEN, token).apply()
+                val inserted = TransactionDb(this).use { it.insert(savedPhone, savedName, amount) }
+                if (inserted > 0) {
+                    // End the session immediately after successful local save.
+                    prefs.edit()
+                        .putBoolean(KEY_SESSION_ACTIVE, false)
+                        .remove(KEY_PHONE)
+                        .remove(KEY_NAME)
+                        .apply()
                 }
-                prefs.edit().remove(KEY_PHONE).remove(KEY_NAME).apply()
             }
         }
     }
@@ -68,27 +84,57 @@ class PhonePeCaptureService : AccessibilityService() {
     }
 
     private fun findName(lines: List<String>): String? {
-        // Search-result/contact layouts usually place a name close to its mobile number.
+        // FIXED ZONE B: complete value after "Banking name:".
+        // PhonePe may wrap the name onto the next Accessibility text node/line.
+        for (i in lines.indices) {
+            val line = lines[i].replace(Regex("\\s+"), " ").trim()
+            val match = Regex("(?i)^banking\\s*name\\s*:\\s*(.*)$").find(line)
+            if (match != null) {
+                val parts = mutableListOf<String>()
+                match.groupValues[1].trim().takeIf { it.isNotBlank() }?.let(parts::add)
+                if (i + 1 < lines.size) {
+                    val next = lines[i + 1].trim()
+                    if (isNameContinuation(next)) parts.add(next)
+                }
+                cleanName(parts.joinToString(" "))?.let { return it }
+            }
+            if (line.equals("Banking name:", ignoreCase = true) && i + 1 < lines.size) {
+                val parts = mutableListOf<String>()
+                if (isNameContinuation(lines[i + 1])) parts.add(lines[i + 1].trim())
+                if (i + 2 < lines.size && isNameContinuation(lines[i + 2])) parts.add(lines[i + 2].trim())
+                cleanName(parts.joinToString(" "))?.let { return it }
+            }
+        }
+
+        // FIXED ZONE A: Search result contact name associated with mobile number.
         val phoneIndexes = lines.indices.filter { findPhone(listOf(lines[it])) != null }
         for (phoneIndex in phoneIndexes) {
-            for (distance in 1..3) {
+            for (distance in 1..4) {
                 val index = phoneIndex - distance
                 if (index >= 0) cleanName(lines[index])?.let { return it }
             }
-            for (distance in 1..2) {
+            for (distance in 1..3) {
                 val index = phoneIndex + distance
                 if (index < lines.size) cleanName(lines[index])?.let { return it }
             }
         }
-        val labels = listOf("pay to", "send to", "recipient", "banking name", "to:", "contact:")
+
+        val labels = listOf("pay to", "send to", "recipient", "to:", "contact:")
         for (i in lines.indices) {
             val line = lines[i].trim()
-            val lower = line.lowercase(Locale.ROOT)
-            val label = labels.firstOrNull { lower.startsWith(it) } ?: continue
-            cleanName(line.removePrefix(label).trim(' ', ':', '-'))?.let { return it }
+            val label = labels.firstOrNull { line.startsWith(it, ignoreCase = true) } ?: continue
+            cleanName(line.substring(label.length).trim(' ', ':', '-'))?.let { return it }
             if (i + 1 < lines.size) cleanName(lines[i + 1])?.let { return it }
         }
         return null
+    }
+
+    private fun isNameContinuation(raw: String): Boolean {
+        val value = raw.replace(Regex("\\s+"), " ").trim()
+        if (value.isBlank() || value.length > 45 || value.any { it.isDigit() }) return false
+        val lower = value.lowercase(Locale.ROOT)
+        if (listOf("upi", "transfer money", "pay", "₹", "rs.", "amount", "banking name").any { lower.contains(it) }) return false
+        return value.any(Char::isLetter)
     }
 
     private fun cleanName(raw: String): String? {
@@ -119,6 +165,8 @@ class PhonePeCaptureService : AccessibilityService() {
         private const val KEY_PHONE = "mobile"
         private const val KEY_NAME = "name"
         private const val KEY_LAST_TOKEN = "last_saved_token"
+        private const val KEY_SESSION_ACTIVE = "capture_session_active"
+        private val FIRST_SCREEN_TERMS = listOf("select contact to pay", "new mobile number")
         private const val STATUS_PREFS = "capture_service_status"
         private const val KEY_LAST_HEARTBEAT = "last_heartbeat_ms"
         private val THIRD_SCREEN_TERMS = listOf("payment successful", "payment failed", "transaction successful", "payment completed", "paid successfully", "payment declined", "payment cancelled", "payment canceled", "view receipt", "share receipt")
