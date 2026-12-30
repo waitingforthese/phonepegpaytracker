@@ -6,7 +6,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import java.math.BigDecimal
 import java.util.Locale
 
-/** Read-only capture from PhonePe's first two transaction screens. */
+/** Read-only capture from PhonePe's first two pre-payment screens. */
 class PhonePeCaptureService : AccessibilityService() {
     private val prefs by lazy { getSharedPreferences("capture_session", MODE_PRIVATE) }
 
@@ -15,35 +15,56 @@ class PhonePeCaptureService : AccessibilityService() {
         val root = rootInActiveWindow ?: return
         val lines = mutableListOf<String>()
         collectText(root, lines)
-        val clean = lines.map { it.replace(Regex("\\s+"), " ").trim() }.filter { it.isNotBlank() }.distinct()
+        val clean = lines.map { it.replace(Regex("\\s+"), " ").trim() }
+            .filter { it.isNotBlank() }.distinct()
         if (clean.isEmpty()) return
         val allText = clean.joinToString(" ").lowercase(Locale.ROOT)
 
-        // The third/receipt/result screen is intentionally ignored in its entirety.
-        if (THIRD_SCREEN_TERMS.any { allText.contains(it) }) return
-        // Never inspect or retain credentials.
+        // Do not read or retain credential-entry screens.
         if (CREDENTIAL_TERMS.any { allText.contains(it) }) return
 
-        val phone = findPhone(clean)
-        val name = findName(clean)
-        val amount = findAmount(clean)
-
-        // Screen 1: cache only name/mobile. Screen 2: add amount and save once.
-        if (!phone.isNullOrBlank()) prefs.edit().putString(KEY_PHONE, phone).apply()
-        if (!name.isNullOrBlank()) prefs.edit().putString(KEY_NAME, name).apply()
-        if (amount != null && amount > 0L) {
-            val savedPhone = prefs.getString(KEY_PHONE, null).orEmpty()
-            val savedName = prefs.getString(KEY_NAME, null).orEmpty()
-            if (savedPhone.matches(Regex("[6-9][0-9]{9}")) && savedName.isNotBlank()) {
-                val token = "${savedPhone}_${savedName}_${amount}"
-                if (prefs.getString(KEY_LAST_TOKEN, "") != token) {
-                    val inserted = TransactionDb(this).use { it.insert(savedPhone, savedName, amount) }
-                    if (inserted > 0) prefs.edit().putString(KEY_LAST_TOKEN, token).apply()
-                }
-                prefs.edit().remove(KEY_PHONE).remove(KEY_NAME).apply()
-            }
+        when {
+            isContactScreen(allText) -> captureContactScreen(clean)
+            isAmountScreen(allText) -> captureAmountScreen(clean)
+            // All other PhonePe screens, including the later result screen, are ignored.
+            else -> Unit
         }
     }
+
+    /** Screen 1: Select contact to pay. Cache only the mobile number. */
+    private fun captureContactScreen(lines: List<String>) {
+        val phone = findPhone(lines) ?: return
+        prefs.edit()
+            .putString(KEY_PHONE, phone)
+            .putBoolean(KEY_CONTACT_READY, true)
+            .remove(KEY_NAME)
+            .remove(KEY_AMOUNT)
+            .apply()
+    }
+
+    /** Screen 2: Transfer Money to. Save only when banking name, amount and cached phone exist. */
+    private fun captureAmountScreen(lines: List<String>) {
+        if (!prefs.getBoolean(KEY_CONTACT_READY, false)) return
+        val phone = prefs.getString(KEY_PHONE, null).orEmpty()
+        if (!phone.matches(Regex("[6-9][0-9]{9}"))) return
+
+        val bankingName = findBankingName(lines) ?: return
+        val amount = findAmount(lines) ?: return
+        if (amount <= 0L) return
+
+        // One save per Screen-1 -> Screen-2 session. Clearing the session prevents
+        // repeated accessibility events from inserting the same screen repeatedly.
+        val inserted = TransactionDb(this).use { it.insert(phone, bankingName, amount) }
+        if (inserted > 0) {
+            prefs.edit().clear().apply()
+        }
+    }
+
+    private fun isContactScreen(text: String): Boolean =
+        text.contains("select contact to pay")
+
+    private fun isAmountScreen(text: String): Boolean =
+        text.contains("transfer money to") && text.contains("banking name")
 
     private fun collectText(node: AccessibilityNodeInfo?, out: MutableList<String>) {
         if (node == null || node.isPassword) return
@@ -58,20 +79,15 @@ class PhonePeCaptureService : AccessibilityService() {
         return null
     }
 
-    private fun findName(lines: List<String>): String? {
-        val labels = listOf("pay to", "send to", "recipient", "banking name", "to:")
+    /** Extract the value associated with the explicit Banking name label only. */
+    private fun findBankingName(lines: List<String>): String? {
         for (i in lines.indices) {
             val line = lines[i].trim()
-            val lower = line.lowercase(Locale.ROOT)
-            if (labels.any { lower.startsWith(it) }) {
-                val candidate = line.substringAfter(':', line.substringAfter("to", "")).trim(' ', ':', '-')
-                cleanName(candidate)?.let { return it }
+            val match = Regex("^banking\\s*name\\s*:?\\s*(.*)$", RegexOption.IGNORE_CASE).find(line)
+            if (match != null) {
+                cleanName(match.groupValues[1])?.let { return it }
                 if (i + 1 < lines.size) cleanName(lines[i + 1])?.let { return it }
             }
-        }
-        // Common contact screen layout: a standalone name near a mobile number.
-        for (i in lines.indices) {
-            if (findPhone(listOf(lines[i])) != null && i > 0) cleanName(lines[i - 1])?.let { return it }
         }
         return null
     }
@@ -80,7 +96,7 @@ class PhonePeCaptureService : AccessibilityService() {
         val value = raw.replace(Regex("\\s+"), " ").trim(' ', ':', '-')
         if (value.length !in 2..70 || value.any { it.isDigit() }) return null
         val lower = value.lowercase(Locale.ROOT)
-        if (listOf("phonepe", "payment", "amount", "continue", "cancel", "successful", "failed", "upi pin").any { lower.contains(it) }) return null
+        if (listOf("phonepe", "payment", "amount", "continue", "cancel", "upi pin").any { lower.contains(it) }) return null
         return value.takeIf { it.any(Char::isLetter) }
     }
 
@@ -99,9 +115,9 @@ class PhonePeCaptureService : AccessibilityService() {
     companion object {
         private const val PHONEPE_PACKAGE = "com.phonepe.app"
         private const val KEY_PHONE = "mobile"
+        private const val KEY_CONTACT_READY = "contact_ready"
         private const val KEY_NAME = "name"
-        private const val KEY_LAST_TOKEN = "last_saved_token"
-        private val THIRD_SCREEN_TERMS = listOf("payment successful", "payment failed", "transaction successful", "payment completed", "paid successfully", "payment declined", "payment cancelled", "payment canceled", "view receipt", "share receipt")
+        private const val KEY_AMOUNT = "amount"
         private val CREDENTIAL_TERMS = listOf("upi pin", "enter pin", "enter otp", "verification code", "one time password")
     }
 }
