@@ -46,3 +46,10 @@ After the first screen is recognized, the app temporarily stores the mobile numb
 
 ## Accessibility enable button fix (V6)
 The main-screen button now checks Android's enabled Accessibility Services list before opening Settings. If the service is already enabled, tapping the button only shows an "already enabled" message and does not reopen the consent screen. If Android/Vivo actually disables the service, the button opens Accessibility Settings so the user can re-enable it. The app does not silently grant or bypass Accessibility permission.
+
+
+## V7 parsing corrections
+- Beneficiary name parsing prioritizes the explicit `Banking name:` label and joins wrapped continuation lines (example: `SNEHA RAHUL JAGTAP` + `PATIL`).
+- Search-result name parsing checks the last mobile-number occurrence first, which is typically the contact row rather than the search input.
+- Amount parsing now selects the last currency value in Accessibility traversal order, to avoid taking an older ₹1 bubble displayed above the amount-entry field. This is still dependent on the PhonePe Accessibility tree order; verify on device.
+- Android Accessibility permission is controlled by Android/Vivo. The app cannot grant or retain that permission if the OS turns it off or resets it after reinstall/update. The in-app button only opens Settings when the service is not enabled.

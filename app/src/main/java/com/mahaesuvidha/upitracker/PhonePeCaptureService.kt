@@ -84,47 +84,34 @@ class PhonePeCaptureService : AccessibilityService() {
     }
 
     private fun findName(lines: List<String>): String? {
-        // FIXED ZONE B: complete value after "Banking name:".
-        // PhonePe may wrap the name onto the next Accessibility text node/line.
+        // Zone 2 has priority: parse the beneficiary name after the explicit label.
         for (i in lines.indices) {
             val line = lines[i].replace(Regex("\\s+"), " ").trim()
-            val match = Regex("(?i)^banking\\s*name\\s*:\\s*(.*)$").find(line)
+            val match = Regex("(?i)banking\\s*name\\s*:\\s*(.*)$").find(line)
             if (match != null) {
                 val parts = mutableListOf<String>()
                 match.groupValues[1].trim().takeIf { it.isNotBlank() }?.let(parts::add)
-                if (i + 1 < lines.size) {
-                    val next = lines[i + 1].trim()
-                    if (isNameContinuation(next)) parts.add(next)
+                // PhonePe wraps long beneficiary names, e.g. "... JAGTAP" + "PATIL".
+                var j = i + 1
+                while (j < lines.size && parts.size < 3 && isNameContinuation(lines[j])) {
+                    parts.add(lines[j].trim())
+                    j++
                 }
-                cleanName(parts.joinToString(" "))?.let { return it }
-            }
-            if (line.equals("Banking name:", ignoreCase = true) && i + 1 < lines.size) {
-                val parts = mutableListOf<String>()
-                if (isNameContinuation(lines[i + 1])) parts.add(lines[i + 1].trim())
-                if (i + 2 < lines.size && isNameContinuation(lines[i + 2])) parts.add(lines[i + 2].trim())
                 cleanName(parts.joinToString(" "))?.let { return it }
             }
         }
 
-        // FIXED ZONE A: Search result contact name associated with mobile number.
+        // Zone 1: the result row is the last occurrence of the searched mobile number.
         val phoneIndexes = lines.indices.filter { findPhone(listOf(lines[it])) != null }
-        for (phoneIndex in phoneIndexes) {
+        for (phoneIndex in phoneIndexes.asReversed()) {
             for (distance in 1..4) {
                 val index = phoneIndex - distance
                 if (index >= 0) cleanName(lines[index])?.let { return it }
             }
-            for (distance in 1..3) {
+            for (distance in 1..2) {
                 val index = phoneIndex + distance
                 if (index < lines.size) cleanName(lines[index])?.let { return it }
             }
-        }
-
-        val labels = listOf("pay to", "send to", "recipient", "to:", "contact:")
-        for (i in lines.indices) {
-            val line = lines[i].trim()
-            val label = labels.firstOrNull { line.startsWith(it, ignoreCase = true) } ?: continue
-            cleanName(line.substring(label.length).trim(' ', ':', '-'))?.let { return it }
-            if (i + 1 < lines.size) cleanName(lines[i + 1])?.let { return it }
         }
         return null
     }
@@ -143,19 +130,29 @@ class PhonePeCaptureService : AccessibilityService() {
         val lower = value.lowercase(Locale.ROOT)
         val blocked = listOf("phonepe", "payment", "amount", "continue", "cancel", "successful",
             "failed", "upi pin", "all contacts", "search", "recent", "contacts", "see all",
-            "enter mobile", "mobile number", "scan any", "bank account", "history")
+            "enter mobile", "mobile number", "scan any", "bank account", "history",
+            "select contact to pay", "new mobile number", "transfer money to", "pay",
+            "send", "request", "upi", "verified")
         if (blocked.any { lower == it || lower.contains(it) }) return null
         return value.takeIf { it.any(Char::isLetter) }
     }
 
     private fun findAmount(lines: List<String>): Long? {
         val currency = Regex("(?:₹|\\bINR\\s*|\\bRs\\.?\\s*)([0-9][0-9,]*(?:\\.[0-9]{1,2})?)", RegexOption.IGNORE_CASE)
+        // PhonePe transfer page can also show older ₹1 chat/payment cards above.
+        // The current amount-entry field is lower on the screen, so select the
+        // last currency value in Accessibility traversal order, not the first.
+        val candidates = mutableListOf<Long>()
         for (line in lines) {
-            currency.find(line)?.groupValues?.get(1)?.replace(",", "")?.let { value ->
-                try { return BigDecimal(value).movePointRight(2).longValueExact() } catch (_: Exception) { }
+            currency.findAll(line).forEach { match ->
+                val value = match.groupValues[1].replace(",", "")
+                try {
+                    BigDecimal(value).movePointRight(2).longValueExact()
+                        .takeIf { it > 0L }?.let(candidates::add)
+                } catch (_: Exception) { }
             }
         }
-        return null
+        return candidates.lastOrNull()
     }
 
     override fun onInterrupt() = Unit
