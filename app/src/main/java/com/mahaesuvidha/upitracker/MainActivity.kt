@@ -406,39 +406,56 @@ class MainActivity : Activity() {
         }
     }
 
-    @Deprecated("Deprecated in Android API; retained for broad device compatibility")
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == 7320 && resultCode == RESULT_OK && data != null) {
-            val serviceIntent = Intent(this, PhonePeOcrCaptureService::class.java).apply {
-                putExtra(PhonePeOcrCaptureService.EXTRA_RESULT_CODE, resultCode)
-                putExtra(PhonePeOcrCaptureService.EXTRA_DATA, data)
-            }
-            if (Build.VERSION.SDK_INT >= 26) startForegroundService(serviceIntent) else startService(serviceIntent)
-            Toast.makeText(this, "Screen capture permission granted. Open PhonePe to test OCR.", Toast.LENGTH_LONG).show()
-        } else if (requestCode == 410 && resultCode == RESULT_OK) data?.data?.let { exportCsv(it) }
-    }
+@Deprecated("Deprecated in Android API; retained for broad device compatibility")
+override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+    super.onActivityResult(requestCode, resultCode, data)
 
-    private fun exportCsv(uri: Uri) {
-        try {
-            contentResolver.openOutputStream(uri)?.use { stream ->
-                OutputStreamWriter(stream, Charsets.UTF_8).use { writer ->
-                    writer.write("Date,Name,Mobile No,Type,Amount,Payment Source,Note\n")
-                    db.all().asReversed().forEach { tx ->
-                        val cols = listOf(
-                            tx.date, tx.person, tx.phoneNumber, tx.type,
-                            BigDecimal(tx.amountPaise).movePointLeft(2).toPlainString(),
-                            tx.app, tx.note
-                        )
-                        writer.write(cols.joinToString(",") { "\"${it.replace("\"", "\"\"")}\"" } + "\n")
-                    }
-                }
+    if (requestCode == 7320) {
+        if (resultCode == RESULT_OK && data != null) {
+            Toast.makeText(
+                this,
+                "Screen capture permission received. Starting OCR...",
+                Toast.LENGTH_LONG
+            ).show()
+
+            val serviceIntent = Intent(
+                this,
+                PhonePeOcrCaptureService::class.java
+            ).apply {
+                putExtra(
+                    PhonePeOcrCaptureService.EXTRA_RESULT_CODE,
+                    resultCode
+                )
+                putExtra(
+                    PhonePeOcrCaptureService.EXTRA_DATA,
+                    data
+                )
             }
-            Toast.makeText(this, "CSV exported", Toast.LENGTH_LONG).show()
-        } catch (e: Exception) {
-            Toast.makeText(this, "Export failed: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
+
+            try {
+                if (Build.VERSION.SDK_INT >= 26) {
+                    startForegroundService(serviceIntent)
+                } else {
+                    startService(serviceIntent)
+                }
+            } catch (e: Exception) {
+                Toast.makeText(
+                    this,
+                    "OCR service start failed: ${e.javaClass.simpleName}",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        } else {
+            Toast.makeText(
+                this,
+                "Screen capture permission was not granted. Result=$resultCode",
+                Toast.LENGTH_LONG
+            ).show()
         }
+    } else if (requestCode == 410 && resultCode == RESULT_OK) {
+        data?.data?.let { exportCsv(it) }
     }
+}
 
     private fun today(): String = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
     private fun money(paise: Long): String = currency.format(paise / 100.0)
