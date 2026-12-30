@@ -48,8 +48,11 @@ class PhonePeCaptureService : AccessibilityService() {
         val phone = prefs.getString(KEY_PHONE, null).orEmpty()
         if (!phone.matches(Regex("[6-9][0-9]{9}"))) return
 
-        val bankingName = findBankingName(lines) ?: return
-        val amount = findAmount(lines) ?: return
+        val bankingNameIndex = findBankingNameIndex(lines) ?: return
+        val bankingName = findBankingName(lines, bankingNameIndex) ?: return
+        // Amount must occur AFTER the Banking Name value in Accessibility text order.
+        // Amounts elsewhere on the screen (e.g. unrelated balances) are ignored.
+        val amount = findAmountBelowBankingName(lines, bankingNameIndex) ?: return
         if (amount <= 0L) return
 
         // One save per Screen-1 -> Screen-2 session. Clearing the session prevents
@@ -79,15 +82,36 @@ class PhonePeCaptureService : AccessibilityService() {
         return null
     }
 
-    /** Extract the value associated with the explicit Banking name label only. */
-    private fun findBankingName(lines: List<String>): String? {
-        for (i in lines.indices) {
-            val line = lines[i].trim()
-            val match = Regex("^banking\\s*name\\s*:?\\s*(.*)$", RegexOption.IGNORE_CASE).find(line)
-            if (match != null) {
-                cleanName(match.groupValues[1])?.let { return it }
-                if (i + 1 < lines.size) cleanName(lines[i + 1])?.let { return it }
-            }
+    /** Index of the explicit Banking name label in the Accessibility text sequence. */
+    private fun findBankingNameIndex(lines: List<String>): Int? {
+        return lines.indexOfFirst { line ->
+            Regex("^banking\\s*name\\s*:?\\s*.*$", RegexOption.IGNORE_CASE).matches(line.trim())
+        }.takeIf { it >= 0 }
+    }
+
+    /** Extract Banking Name from the label's inline value or the next text node. */
+    private fun findBankingName(lines: List<String>, labelIndex: Int): String? {
+        val label = lines[labelIndex].trim()
+        val inline = Regex("^banking\\s*name\\s*:?\\s*(.*)$", RegexOption.IGNORE_CASE)
+            .find(label)?.groupValues?.get(1).orEmpty()
+        cleanName(inline)?.let { return it }
+        if (labelIndex + 1 < lines.size) cleanName(lines[labelIndex + 1])?.let { return it }
+        return null
+    }
+
+    /**
+     * Find the first currency amount after the Banking Name value, not anywhere
+     * else on the screen. This uses Accessibility node traversal order as the
+     * best available positional signal; it is not a pixel-coordinate guarantee.
+     */
+    private fun findAmountBelowBankingName(lines: List<String>, labelIndex: Int): Long? {
+        val currency = Regex("(?:₹\\s*|\\bINR\\s*|\\bRs\\.?\\s*)([0-9][0-9,]*(?:\\.[0-9]{1,2})?)", RegexOption.IGNORE_CASE)
+        for (i in (labelIndex + 1) until lines.size) {
+            val value = currency.find(lines[i])?.groupValues?.get(1)?.replace(",", "") ?: continue
+            try {
+                val amount = BigDecimal(value).movePointRight(2).longValueExact()
+                if (amount > 0L) return amount
+            } catch (_: Exception) { /* continue to next text node */ }
         }
         return null
     }
@@ -100,15 +124,6 @@ class PhonePeCaptureService : AccessibilityService() {
         return value.takeIf { it.any(Char::isLetter) }
     }
 
-    private fun findAmount(lines: List<String>): Long? {
-        val currency = Regex("(?:₹|\\bINR\\s*|\\bRs\\.?\\s*)([0-9][0-9,]*(?:\\.[0-9]{1,2})?)", RegexOption.IGNORE_CASE)
-        for (line in lines) {
-            currency.find(line)?.groupValues?.get(1)?.replace(",", "")?.let { value ->
-                try { return BigDecimal(value).movePointRight(2).longValueExact() } catch (_: Exception) { }
-            }
-        }
-        return null
-    }
 
     override fun onInterrupt() = Unit
 
