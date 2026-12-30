@@ -26,7 +26,16 @@ class MainActivity : Activity() {
         header.addView(text("UPI Tracker", 27, Color.WHITE, true))
         header.addView(text("Saved fields: Mobile Number • Name • Amount", 13, Color.LTGRAY, false))
         root.addView(header)
-        captureButton = Button(this).apply { isAllCaps = false; setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } }
+        captureButton = Button(this).apply {
+            isAllCaps = false
+            setOnClickListener {
+                if (isCaptureEnabled()) {
+                    Toast.makeText(this@MainActivity, "PhonePe Capture is already enabled.", Toast.LENGTH_SHORT).show()
+                } else {
+                    startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                }
+            }
+        }
         root.addView(captureButton)
         val scroll = ScrollView(this)
         list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(16,12,16,16) }
@@ -39,17 +48,25 @@ class MainActivity : Activity() {
 
     override fun onResume() { super.onResume(); if (::list.isInitialized) { refresh(); updateCaptureButton() } }
 
-    private fun updateCaptureButton() {
+    private fun isCaptureEnabled(): Boolean {
         val component = ComponentName(this, PhonePeCaptureService::class.java)
-        val enabled = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES).orEmpty()
-            .split(':').any { ComponentName.unflattenFromString(it.trim()) == component }
+        return Settings.Secure.getString(
+            contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+        ).orEmpty().split(':').any {
+            ComponentName.unflattenFromString(it.trim()) == component
+        }
+    }
+
+    private fun updateCaptureButton() {
+        val enabled = isCaptureEnabled()
         val heartbeat = getSharedPreferences("capture_service_status", MODE_PRIVATE)
             .getLong("last_heartbeat_ms", 0L)
         val recentlyActive = heartbeat > 0L && System.currentTimeMillis() - heartbeat < 120_000L
         captureButton.text = when {
             !enabled -> "Enable PhonePe Capture"
             recentlyActive -> "✓ PhonePe Capture Active"
-            else -> "PhonePe Capture Enabled • Check service"
+            else -> "✓ PhonePe Capture Enabled"
         }
     }
 

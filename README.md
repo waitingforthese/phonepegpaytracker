@@ -42,3 +42,7 @@ The `Banking name:` value is assembled across adjacent Accessibility text nodes 
 
 ## Immediate session close
 After the first screen is recognized, the app temporarily stores the mobile number. On the second screen it captures the complete Banking Name and amount. As soon as all three values are available and the local database insert succeeds, it clears temporary values and marks the PhonePe capture session inactive. Further PhonePe events are ignored until a new first-screen search result (`Select contact to pay` / `New Mobile Number` with a valid mobile number) is detected. The Android Accessibility service remains enabled so a future capture can start without asking the user to re-enable it.
+
+
+## Accessibility enable button fix (V6)
+The main-screen button now checks Android's enabled Accessibility Services list before opening Settings. If the service is already enabled, tapping the button only shows an "already enabled" message and does not reopen the consent screen. If Android/Vivo actually disables the service, the button opens Accessibility Settings so the user can re-enable it. The app does not silently grant or bypass Accessibility permission.
