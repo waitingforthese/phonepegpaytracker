@@ -3,11 +3,15 @@ package com.mahaesuvidha.upitracker
 import android.accessibilityservice.AccessibilityService
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.os.Handler
+import android.os.Looper
 import java.math.BigDecimal
 import java.util.Locale
 
 /** Read-only capture from PhonePe's first two pre-payment screens. */
 class PhonePeCaptureService : AccessibilityService() {
+    private val captureHandler = Handler(Looper.getMainLooper())
+    private var pendingAmountCheck: Runnable? = null
     private val prefs by lazy { getSharedPreferences("capture_session", MODE_PRIVATE) }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -51,31 +55,53 @@ class PhonePeCaptureService : AccessibilityService() {
         val phone = prefs.getString(KEY_PHONE, null).orEmpty()
         if (!phone.matches(Regex("[6-9][0-9]{9}"))) return
 
-        findAmountInInputBox(root)?.let { amount ->
-            prefs.edit().putLong(KEY_AMOUNT, amount).apply()
+        // Each text-change event restarts the quiet-period timer. This prevents
+        // saving a partial value while the user is still typing the amount.
+        val bankingName = findBankingName(lines)
+        val currentAmount = findAmountInInputBox(root)
+        if (currentAmount != null) {
+            prefs.edit().putLong(KEY_AMOUNT, currentAmount).apply()
         }
+        if (bankingName == null || currentAmount == null) return
 
-        val amount = prefs.getLong(KEY_AMOUNT, 0L)
-        if (amount <= 0L) return
-
-        val bankingName = findBankingName(lines) ?: return
-        val inserted = TransactionDb(this).use { it.insert(phone, bankingName, amount) }
-        if (inserted > 0L) {
-            // End this capture session. Accessibility service itself stays enabled
-            // so the next PhonePe transaction can be captured without Settings.
-            prefs.edit().clear().apply()
+        pendingAmountCheck?.let(captureHandler::removeCallbacks)
+        val stablePhone = phone
+        val stableBankingName = bankingName
+        val check = Runnable {
+            val latestRoot = rootInActiveWindow ?: return@Runnable
+            val latestLines = mutableListOf<String>()
+            collectText(latestRoot, latestLines)
+            val latestClean = latestLines.map { it.replace(Regex("\\s+"), " ").trim() }
+                .filter { it.isNotBlank() }.distinct()
+            val latestText = latestClean.joinToString(" ").lowercase(Locale.ROOT)
+            if (!isAmountScreen(latestText)) return@Runnable
+            val latestName = findBankingName(latestClean) ?: return@Runnable
+            val latestAmount = findAmountInInputBox(latestRoot) ?: return@Runnable
+            if (latestName != stableBankingName) return@Runnable
+            val inserted = TransactionDb(this).use { it.insert(stablePhone, latestName, latestAmount) }
+            if (inserted > 0L) {
+                // Stop this capture session, not Android's Accessibility Service.
+                pendingAmountCheck = null
+                prefs.edit().clear().apply()
+            }
         }
+        pendingAmountCheck = check
+        captureHandler.postDelayed(check, AMOUNT_STABLE_DELAY_MS)
     }
 
+    /** Accept only a 1-6 digit amount from the designated editable input box. */
     private fun findAmountInInputBox(root: AccessibilityNodeInfo): Long? {
         val candidates = mutableListOf<String>()
         collectAmountInputTexts(root, candidates)
-        val currency = Regex("(?:₹\\s*|\\bINR\\s*|\\bRs\\.?\\s*)?([0-9][0-9,]*(?:\\.[0-9]{1,2})?)", RegexOption.IGNORE_CASE)
+        val amountPattern = Regex("^\\s*(?:₹\\s*|INR\\s*|Rs\\.?\\s*)?([0-9][0-9,]{0,7})(?:\\.([0-9]{1,2}))?\\s*$", RegexOption.IGNORE_CASE)
         for (candidate in candidates) {
-            val match = currency.find(candidate) ?: continue
-            val raw = match.groupValues[1].replace(",", "")
+            val match = amountPattern.matchEntire(candidate) ?: continue
+            val wholeDigits = match.groupValues[1].filter(Char::isDigit)
+            val decimalDigits = match.groupValues[2]
+            if (wholeDigits.length !in 1..6) continue
+            val normalized = wholeDigits + if (decimalDigits.isNotEmpty()) "." + decimalDigits else ""
             try {
-                val amount = BigDecimal(raw).movePointRight(2).longValueExact()
+                val amount = BigDecimal(normalized).movePointRight(2).longValueExact()
                 if (amount > 0L) return amount
             } catch (_: Exception) { }
         }
@@ -137,7 +163,16 @@ class PhonePeCaptureService : AccessibilityService() {
     }
 
 
-    override fun onInterrupt() = Unit
+    override fun onInterrupt() {
+        pendingAmountCheck?.let(captureHandler::removeCallbacks)
+        pendingAmountCheck = null
+    }
+
+    override fun onDestroy() {
+        pendingAmountCheck?.let(captureHandler::removeCallbacks)
+        pendingAmountCheck = null
+        super.onDestroy()
+    }
 
     companion object {
         private const val PHONEPE_PACKAGE = "com.phonepe.app"
@@ -145,6 +180,7 @@ class PhonePeCaptureService : AccessibilityService() {
         private const val KEY_CONTACT_READY = "contact_ready"
         private const val KEY_NAME = "name"
         private const val KEY_AMOUNT = "amount"
+        private const val AMOUNT_STABLE_DELAY_MS = 800L
         private val CREDENTIAL_TERMS = listOf("upi pin", "enter pin", "enter otp", "verification code", "one time password")
     }
 }
