@@ -6,6 +6,8 @@ import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
 import android.provider.Settings
+import android.net.Uri
+import android.os.Build
 import android.view.Gravity
 import android.widget.*
 import java.text.NumberFormat
@@ -26,8 +28,24 @@ class MainActivity : Activity() {
         header.addView(text("UPI Tracker", 27, Color.WHITE, true))
         header.addView(text("Saved fields: Mobile Number • Name • Amount", 13, Color.LTGRAY, false))
         root.addView(header)
-        captureButton = Button(this).apply { isAllCaps = false; setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } }
+        captureButton = Button(this).apply {
+            isAllCaps = false
+            setOnClickListener {
+                if (!Settings.canDrawOverlays(this@MainActivity)) {
+                    val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                    startActivity(intent)
+                } else {
+                    FloatingControlService.start(this@MainActivity)
+                }
+            }
+        }
         root.addView(captureButton)
+        val accessibilityButton = Button(this).apply {
+            text = "Open Accessibility Settings"
+            isAllCaps = false
+            setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+        }
+        root.addView(accessibilityButton)
         val scroll = ScrollView(this)
         list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(16,12,16,16) }
         scroll.addView(list)
@@ -37,13 +55,19 @@ class MainActivity : Activity() {
         updateCaptureButton()
     }
 
-    override fun onResume() { super.onResume(); if (::list.isInitialized) { refresh(); updateCaptureButton() } }
+    override fun onResume() {
+        super.onResume()
+        if (::list.isInitialized) {
+            refresh(); updateCaptureButton()
+            if (Settings.canDrawOverlays(this)) FloatingControlService.start(this)
+        }
+    }
 
     private fun updateCaptureButton() {
         val component = ComponentName(this, PhonePeCaptureService::class.java)
         val enabled = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES).orEmpty()
             .split(':').any { ComponentName.unflattenFromString(it.trim()) == component }
-        captureButton.text = if (enabled) "✓ PhonePe Capture Enabled" else "Enable PhonePe Capture"
+        captureButton.text = if (!Settings.canDrawOverlays(this)) "Grant Overlay Permission" else "✓ Floating Control Permission Granted"
     }
 
     private fun refresh() {
