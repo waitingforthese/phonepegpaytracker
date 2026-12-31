@@ -3,6 +3,12 @@ package com.mahaesuvidha.upitracker
 import android.accessibilityservice.AccessibilityService
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.WindowManager
+import android.widget.TextView
 import android.os.Handler
 import android.os.Looper
 import java.math.BigDecimal
@@ -13,8 +19,21 @@ class PhonePeCaptureService : AccessibilityService() {
     private val captureHandler = Handler(Looper.getMainLooper())
     private var pendingAmountCheck: Runnable? = null
     private val prefs by lazy { getSharedPreferences("capture_session", MODE_PRIVATE) }
+    private var windowManager: WindowManager? = null
+    private var floatingButton: TextView? = null
+    private var floatingParams: WindowManager.LayoutParams? = null
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        // Start armed by default. After one successful save, the button turns red (OFF).
+        if (!prefs.contains(KEY_MONITORING)) prefs.edit().putBoolean(KEY_MONITORING, true).apply()
+        showFloatingButton()
+        updateFloatingButton()
+    }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (!prefs.getBoolean(KEY_MONITORING, true)) return
         if (event == null || event.packageName?.toString() != PHONEPE_PACKAGE) return
         val root = rootInActiveWindow ?: return
         val lines = mutableListOf<String>()
@@ -80,9 +99,10 @@ class PhonePeCaptureService : AccessibilityService() {
             if (latestName != stableBankingName) return@Runnable
             val inserted = TransactionDb(this).use { it.insert(stablePhone, latestName, latestAmount) }
             if (inserted > 0L) {
-                // Stop this capture session, not Android's Accessibility Service.
+                // Stop capture monitoring, not Android's Accessibility Service.
                 pendingAmountCheck = null
-                prefs.edit().clear().apply()
+                prefs.edit().clear().putBoolean(KEY_MONITORING, false).apply()
+                updateFloatingButton()
             }
         }
         pendingAmountCheck = check
@@ -163,6 +183,87 @@ class PhonePeCaptureService : AccessibilityService() {
     }
 
 
+    private fun showFloatingButton() {
+        if (floatingButton != null) return
+        val wm = windowManager ?: return
+        val button = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(18, 12, 18, 12)
+            elevation = 10f
+        }
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.END
+            x = 18
+            y = 220
+        }
+        var downX = 0f
+        var downY = 0f
+        var startX = 0
+        var startY = 0
+        var moved = false
+        button.setOnTouchListener { _, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.rawX; downY = event.rawY
+                    startX = params.x; startY = params.y; moved = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - downX).toInt()
+                    val dy = (event.rawY - downY).toInt()
+                    if (kotlin.math.abs(dx) > 6 || kotlin.math.abs(dy) > 6) moved = true
+                    if (moved) {
+                        params.x = (startX - dx).coerceAtLeast(0)
+                        params.y = (startY + dy).coerceAtLeast(0)
+                        try { wm.updateViewLayout(button, params) } catch (_: Exception) { }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!moved) toggleMonitoring()
+                    true
+                }
+                else -> true
+            }
+        }
+        try {
+            wm.addView(button, params)
+            floatingButton = button
+            floatingParams = params
+        } catch (_: Exception) {
+            floatingButton = null
+            floatingParams = null
+        }
+    }
+
+    private fun toggleMonitoring() {
+        val enabled = !prefs.getBoolean(KEY_MONITORING, true)
+        pendingAmountCheck?.let(captureHandler::removeCallbacks)
+        pendingAmountCheck = null
+        if (enabled) {
+            // Start a fresh capture session; no previous partial data is reused.
+            prefs.edit().clear().putBoolean(KEY_MONITORING, true).apply()
+        } else {
+            prefs.edit().clear().putBoolean(KEY_MONITORING, false).apply()
+        }
+        updateFloatingButton()
+    }
+
+    private fun updateFloatingButton() {
+        val button = floatingButton ?: return
+        val enabled = prefs.getBoolean(KEY_MONITORING, true)
+        button.text = if (enabled) "● CAPTURE ON" else "● CAPTURE OFF"
+        button.setBackgroundColor(if (enabled) Color.rgb(22, 140, 72) else Color.rgb(198, 40, 40))
+    }
+
     override fun onInterrupt() {
         pendingAmountCheck?.let(captureHandler::removeCallbacks)
         pendingAmountCheck = null
@@ -171,6 +272,9 @@ class PhonePeCaptureService : AccessibilityService() {
     override fun onDestroy() {
         pendingAmountCheck?.let(captureHandler::removeCallbacks)
         pendingAmountCheck = null
+        try { floatingButton?.let { windowManager?.removeView(it) } } catch (_: Exception) { }
+        floatingButton = null
+        floatingParams = null
         super.onDestroy()
     }
 
@@ -180,6 +284,7 @@ class PhonePeCaptureService : AccessibilityService() {
         private const val KEY_CONTACT_READY = "contact_ready"
         private const val KEY_NAME = "name"
         private const val KEY_AMOUNT = "amount"
+        private const val KEY_MONITORING = "monitoring_enabled"
         private const val AMOUNT_STABLE_DELAY_MS = 800L
         private val CREDENTIAL_TERMS = listOf("upi pin", "enter pin", "enter otp", "verification code", "one time password")
     }
