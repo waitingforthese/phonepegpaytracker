@@ -3,6 +3,12 @@ package com.mahaesuvidha.upitracker
 import android.accessibilityservice.AccessibilityService
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.WindowManager
+import android.widget.TextView
 import android.os.Handler
 import android.os.Looper
 import java.math.BigDecimal
@@ -16,8 +22,13 @@ class PhonePeCaptureService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        // Start armed by default. After one successful save, the button turns red (OFF).
+        // This overlay uses TYPE_ACCESSIBILITY_OVERLAY, matching the version
+        // that was visible over PhonePe. The independent service is reserved
+        // for the grey state when Accessibility is disabled.
+        overlayWm = getSystemService(WINDOW_SERVICE) as WindowManager
         if (!prefs.contains(KEY_MONITORING)) prefs.edit().putBoolean(KEY_MONITORING, true).apply()
+        showAccessibilityOverlay()
+        updateAccessibilityOverlay()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -90,6 +101,7 @@ class PhonePeCaptureService : AccessibilityService() {
                 // Stop capture monitoring, not Android's Accessibility Service.
                 pendingAmountCheck = null
                 prefs.edit().clear().putBoolean(KEY_MONITORING, false).apply()
+                updateAccessibilityOverlay()
             }
         }
         pendingAmountCheck = check
@@ -170,6 +182,85 @@ class PhonePeCaptureService : AccessibilityService() {
     }
 
 
+
+    /** Use the Accessibility-specific overlay type so it can remain visible over PhonePe. */
+    private fun showAccessibilityOverlay() {
+        if (accessibilityButton != null) return
+        val wm = overlayWm ?: return
+        val button = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(18, 12, 18, 12)
+            elevation = 12f
+        }
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.END
+            x = 18
+            y = 220
+        }
+        var downX = 0f; var downY = 0f; var startX = 0; var startY = 0; var moved = false
+        button.setOnTouchListener { _, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.rawX; downY = event.rawY
+                    startX = params.x; startY = params.y; moved = false; true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - downX).toInt()
+                    val dy = (event.rawY - downY).toInt()
+                    if (kotlin.math.abs(dx) > 6 || kotlin.math.abs(dy) > 6) moved = true
+                    if (moved) {
+                        params.x = (startX - dx).coerceAtLeast(0)
+                        params.y = (startY + dy).coerceAtLeast(0)
+                        try { wm.updateViewLayout(button, params) } catch (_: Exception) { }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!moved) toggleMonitoringFromOverlay()
+                    true
+                }
+                else -> true
+            }
+        }
+        try {
+            wm.addView(button, params)
+            accessibilityButton = button
+            accessibilityParams = params
+        } catch (_: Exception) {
+            accessibilityButton = null
+            accessibilityParams = null
+        }
+    }
+
+    private fun toggleMonitoringFromOverlay() {
+        pendingAmountCheck?.let(captureHandler::removeCallbacks)
+        pendingAmountCheck = null
+        val next = !prefs.getBoolean(KEY_MONITORING, false)
+        prefs.edit().clear().putBoolean(KEY_MONITORING, next).apply()
+        updateAccessibilityOverlay()
+    }
+
+    private fun updateAccessibilityOverlay() {
+        val button = accessibilityButton ?: return
+        val on = prefs.getBoolean(KEY_MONITORING, false)
+        button.text = if (on) "● CAPTURE ON" else "● CAPTURE OFF"
+        button.setBackgroundColor(if (on) Color.rgb(22, 140, 72) else Color.rgb(198, 40, 40))
+    }
+
+    private fun removeAccessibilityOverlay() {
+        try { accessibilityButton?.let { overlayWm?.removeView(it) } } catch (_: Exception) { }
+        accessibilityButton = null
+        accessibilityParams = null
+    }
+
     override fun onInterrupt() {
         pendingAmountCheck?.let(captureHandler::removeCallbacks)
         pendingAmountCheck = null
@@ -178,6 +269,7 @@ class PhonePeCaptureService : AccessibilityService() {
     override fun onDestroy() {
         pendingAmountCheck?.let(captureHandler::removeCallbacks)
         pendingAmountCheck = null
+        removeAccessibilityOverlay()
         super.onDestroy()
     }
 

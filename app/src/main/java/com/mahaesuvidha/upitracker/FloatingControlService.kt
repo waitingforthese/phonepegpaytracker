@@ -32,6 +32,7 @@ class FloatingControlService : Service() {
 
     private val refreshTask = object : Runnable {
         override fun run() {
+            syncOverlayForAccessibilityState()
             renderState()
             handler.postDelayed(this, 700L)
         }
@@ -117,14 +118,26 @@ class FloatingControlService : Service() {
         return enabled.split(':').any { ComponentName.unflattenFromString(it.trim()) == component }
     }
 
+    // When Accessibility is enabled, PhonePe is controlled by the
+    // TYPE_ACCESSIBILITY_OVERLAY in PhonePeCaptureService. Keep this
+    // independent TYPE_APPLICATION_OVERLAY only for the grey disabled state.
+    private fun syncOverlayForAccessibilityState() {
+        if (isAccessibilityEnabled()) {
+            try { button?.let { wm.removeView(it) } } catch (_: Exception) { }
+            button = null
+        } else if (button == null && Settings.canDrawOverlays(this)) {
+            showButton()
+        }
+    }
+
     private fun renderState() {
         val view = button ?: return
         val accessibilityOn = isAccessibilityEnabled()
-        val monitoringOn = prefs.getBoolean("monitoring_enabled", false)
-        when {
-            !accessibilityOn -> { view.text = "● ACCESSIBILITY OFF"; view.setBackgroundColor(Color.GRAY) }
-            monitoringOn -> { view.text = "● CAPTURE ON"; view.setBackgroundColor(Color.rgb(22, 140, 72)) }
-            else -> { view.text = "● CAPTURE OFF"; view.setBackgroundColor(Color.rgb(198, 40, 40)) }
+        // This service owns only the grey fallback button. Red/green states
+        // are rendered by the AccessibilityService overlay above PhonePe.
+        if (!accessibilityOn) {
+            view.text = "● ACCESSIBILITY OFF"
+            view.setBackgroundColor(Color.GRAY)
         }
     }
 
