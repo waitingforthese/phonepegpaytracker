@@ -20,13 +20,12 @@ class PhonePeCaptureService : AccessibilityService() {
         if (clean.isEmpty()) return
         val allText = clean.joinToString(" ").lowercase(Locale.ROOT)
 
-        // Do not read or retain credential-entry screens.
+        // Never inspect credential-entry screens.
         if (CREDENTIAL_TERMS.any { allText.contains(it) }) return
 
         when {
             isContactScreen(allText) -> captureContactScreen(clean)
-            isAmountScreen(allText) -> captureAmountScreen(clean)
-            // All other PhonePe screens, including the later result screen, are ignored.
+            isAmountScreen(allText) -> captureAmountScreen(root, clean)
             else -> Unit
         }
     }
@@ -42,32 +41,79 @@ class PhonePeCaptureService : AccessibilityService() {
             .apply()
     }
 
-    /** Screen 2: Transfer Money to. Save only when banking name, amount and cached phone exist. */
-    private fun captureAmountScreen(lines: List<String>) {
+    /**
+     * Screen 2: cache the amount from the editable "ENTER AMOUNT OR CHAT"
+     * input node, then wait until Banking Name is exposed by PhonePe.
+     * Save only after phone + input amount + banking name are all available.
+     */
+    private fun captureAmountScreen(root: AccessibilityNodeInfo, lines: List<String>) {
         if (!prefs.getBoolean(KEY_CONTACT_READY, false)) return
         val phone = prefs.getString(KEY_PHONE, null).orEmpty()
         if (!phone.matches(Regex("[6-9][0-9]{9}"))) return
 
-        val bankingName = findBankingNameWithValueIndex(lines) ?: return
-        // Start searching strictly AFTER the Banking Name VALUE node, not merely
-        // after the "Banking name:" label. This prevents a currency value above
-        // or alongside the name label from being selected accidentally.
-        val amount = findAmountBelowBankingName(lines, bankingName.valueIndex) ?: return
+        findAmountInInputBox(root)?.let { amount ->
+            prefs.edit().putLong(KEY_AMOUNT, amount).apply()
+        }
+
+        val amount = prefs.getLong(KEY_AMOUNT, 0L)
         if (amount <= 0L) return
 
-        // One save per Screen-1 -> Screen-2 session. Clearing the session prevents
-        // repeated accessibility events from inserting the same screen repeatedly.
-        val inserted = TransactionDb(this).use { it.insert(phone, bankingName.name, amount) }
-        if (inserted > 0) {
+        val bankingName = findBankingName(lines) ?: return
+        val inserted = TransactionDb(this).use { it.insert(phone, bankingName, amount) }
+        if (inserted > 0L) {
+            // End this capture session. Accessibility service itself stays enabled
+            // so the next PhonePe transaction can be captured without Settings.
             prefs.edit().clear().apply()
         }
+    }
+
+    private fun findAmountInInputBox(root: AccessibilityNodeInfo): Long? {
+        val candidates = mutableListOf<String>()
+        collectAmountInputTexts(root, candidates)
+        val currency = Regex("(?:₹\\s*|\\bINR\\s*|\\bRs\\.?\\s*)?([0-9][0-9,]*(?:\\.[0-9]{1,2})?)", RegexOption.IGNORE_CASE)
+        for (candidate in candidates) {
+            val match = currency.find(candidate) ?: continue
+            val raw = match.groupValues[1].replace(",", "")
+            try {
+                val amount = BigDecimal(raw).movePointRight(2).longValueExact()
+                if (amount > 0L) return amount
+            } catch (_: Exception) { }
+        }
+        return null
+    }
+
+    private fun collectAmountInputTexts(node: AccessibilityNodeInfo?, out: MutableList<String>) {
+        if (node == null || node.isPassword) return
+        val hint = if (android.os.Build.VERSION.SDK_INT >= 26) node.hintText?.toString().orEmpty() else ""
+        val desc = node.contentDescription?.toString().orEmpty()
+        val text = node.text?.toString().orEmpty()
+        val inputBox = node.isEditable ||
+            hint.contains("enter amount or chat", ignoreCase = true) ||
+            desc.contains("enter amount or chat", ignoreCase = true)
+        if (inputBox) {
+            if (text.isNotBlank()) out += text
+            if (desc.isNotBlank()) out += desc
+        }
+        for (i in 0 until node.childCount) collectAmountInputTexts(node.getChild(i), out)
+    }
+
+    private fun findBankingName(lines: List<String>): String? {
+        val labelIndex = lines.indexOfFirst { it.trim().contains("banking name", ignoreCase = true) }
+        if (labelIndex < 0) return null
+        val inline = Regex("banking\\s*name\\s*:?\\s*(.+)$", RegexOption.IGNORE_CASE)
+            .find(lines[labelIndex])?.groupValues?.get(1).orEmpty()
+        cleanName(inline)?.let { return it }
+        for (i in labelIndex + 1 until lines.size) {
+            cleanName(lines[i])?.let { return it }
+        }
+        return null
     }
 
     private fun isContactScreen(text: String): Boolean =
         text.contains("select contact to pay")
 
     private fun isAmountScreen(text: String): Boolean =
-        text.contains("transfer money to") && text.contains("banking name")
+        text.contains("transfer money to") && (text.contains("enter amount or chat") || text.contains("banking name"))
 
     private fun collectText(node: AccessibilityNodeInfo?, out: MutableList<String>) {
         if (node == null || node.isPassword) return
@@ -79,44 +125,6 @@ class PhonePeCaptureService : AccessibilityService() {
     private fun findPhone(lines: List<String>): String? {
         val pattern = Regex("(?<![0-9])(?:\\+91[ -]?)?([6-9][0-9]{9})(?![0-9])")
         for (line in lines) pattern.find(line)?.let { return it.groupValues[1] }
-        return null
-    }
-
-    /** Find the Banking Name and the Accessibility text index containing its value. */
-    private data class BankingNameValue(val name: String, val valueIndex: Int)
-
-    private fun findBankingNameWithValueIndex(lines: List<String>): BankingNameValue? {
-        val labelIndex = lines.indexOfFirst { line ->
-            Regex("^banking\\s*name\\s*:?\\s*.*$", RegexOption.IGNORE_CASE).matches(line.trim())
-        }
-        if (labelIndex < 0) return null
-
-        val label = lines[labelIndex].trim()
-        val inline = Regex("^banking\\s*name\\s*:?\\s*(.*)$", RegexOption.IGNORE_CASE)
-            .find(label)?.groupValues?.get(1).orEmpty()
-        cleanName(inline)?.let { return BankingNameValue(it, labelIndex) }
-
-        for (i in (labelIndex + 1) until lines.size) {
-            val candidate = cleanName(lines[i]) ?: continue
-            return BankingNameValue(candidate, i)
-        }
-        return null
-    }
-
-    /**
-     * Find the first currency amount after the Banking Name value, not anywhere
-     * else on the screen. This uses Accessibility node traversal order as the
-     * best available positional signal; it is not a pixel-coordinate guarantee.
-     */
-    private fun findAmountBelowBankingName(lines: List<String>, labelIndex: Int): Long? {
-        val currency = Regex("(?:₹\\s*|\\bINR\\s*|\\bRs\\.?\\s*)([0-9][0-9,]*(?:\\.[0-9]{1,2})?)", RegexOption.IGNORE_CASE)
-        for (i in (labelIndex + 1) until lines.size) {
-            val value = currency.find(lines[i])?.groupValues?.get(1)?.replace(",", "") ?: continue
-            try {
-                val amount = BigDecimal(value).movePointRight(2).longValueExact()
-                if (amount > 0L) return amount
-            } catch (_: Exception) { /* continue to next text node */ }
-        }
         return null
     }
 
