@@ -19,6 +19,11 @@ class PhonePeCaptureService : AccessibilityService() {
     private val captureHandler = Handler(Looper.getMainLooper())
     private var pendingAmountCheck: Runnable? = null
     private val prefs by lazy { getSharedPreferences("capture_session", MODE_PRIVATE) }
+    // Window and view references must be class properties because the overlay
+    // is created, updated and removed from multiple service lifecycle methods.
+    private var overlayWm: WindowManager? = null
+    private var accessibilityButton: TextView? = null
+    private var accessibilityParams: WindowManager.LayoutParams? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
