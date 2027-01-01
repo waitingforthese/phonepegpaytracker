@@ -87,7 +87,7 @@ class PhonePeCaptureService : AccessibilityService() {
             if (latestName != stableBankingName) return@Runnable
             val inserted = TransactionDb(this).use { it.insert(stablePhone, latestName, latestAmount) }
             if (inserted > 0L) {
-                // Stop capture monitoring, not Android's Accessibility Service.
+                // Stop capture capture, not Android's Accessibility Service.
                 pendingAmountCheck = null
                 prefs.edit().clear().putBoolean(KEY_MONITORING, false).apply()
             }
@@ -187,7 +187,7 @@ class PhonePeCaptureService : AccessibilityService() {
         private const val KEY_CONTACT_READY = "contact_ready"
         private const val KEY_NAME = "name"
         private const val KEY_AMOUNT = "amount"
-        private const val KEY_MONITORING = "monitoring_enabled"
+        private const val KEY_MONITORING = "capture_enabled"
         private const val AMOUNT_STABLE_DELAY_MS = 800L
         private val CREDENTIAL_TERMS = listOf("upi pin", "enter pin", "enter otp", "verification code", "one time password")
     }

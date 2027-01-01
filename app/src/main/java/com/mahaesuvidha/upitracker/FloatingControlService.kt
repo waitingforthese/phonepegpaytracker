@@ -26,9 +26,9 @@ class FloatingControlService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var wm: WindowManager
     private var accessibilityButton: TextView? = null
-    private var monitoringButton: TextView? = null
+    private var captureButton: TextView? = null
     private lateinit var accessibilityParams: WindowManager.LayoutParams
-    private lateinit var monitoringParams: WindowManager.LayoutParams
+    private lateinit var captureParams: WindowManager.LayoutParams
     private val prefs by lazy { getSharedPreferences("capture_session", MODE_PRIVATE) }
     private val uiPrefs by lazy { getSharedPreferences("floating_control", MODE_PRIVATE) }
 
@@ -50,7 +50,7 @@ class FloatingControlService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            prefs.edit().clear().putBoolean("monitoring_enabled", false).apply()
+            prefs.edit().clear().putBoolean("capture_enabled", false).apply()
             stopSelf()
             return START_NOT_STICKY
         }
@@ -75,11 +75,11 @@ class FloatingControlService : Service() {
         val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
                    else WindowManager.LayoutParams.TYPE_PHONE
         accessibilityParams = makeParams(type, 170)
-        monitoringParams = makeParams(type, 230)
+        captureParams = makeParams(type, 230)
         accessibilityButton = makeButton("ACCESSIBILITY")
-        monitoringButton = makeButton("MONITORING")
+        captureButton = makeButton("CAPTURE")
         attachButton(accessibilityButton!!, accessibilityParams, true)
-        attachButton(monitoringButton!!, monitoringParams, false)
+        attachButton(captureButton!!, captureParams, false)
         renderState()
     }
 
@@ -92,7 +92,7 @@ class FloatingControlService : Service() {
     ).apply {
         gravity = Gravity.TOP or Gravity.END
         x = uiPrefs.getInt("x", 18)
-        this.y = uiPrefs.getInt(if (y == 170) "accessibility_y" else "monitoring_y", y)
+        this.y = uiPrefs.getInt(if (y == 170) "accessibility_y" else "capture_y", y)
     }
 
     private fun makeButton(label: String) = TextView(this).apply {
@@ -125,12 +125,12 @@ class FloatingControlService : Service() {
                 MotionEvent.ACTION_UP -> {
                     if (moved) {
                         uiPrefs.edit().putInt("x", lp.x)
-                            .putInt(if (isAccessibility) "accessibility_y" else "monitoring_y", lp.y).apply()
+                            .putInt(if (isAccessibility) "accessibility_y" else "capture_y", lp.y).apply()
                     } else if (isAccessibility) {
                         startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                     } else {
-                        val next = !prefs.getBoolean("monitoring_enabled", false)
-                        prefs.edit().clear().putBoolean("monitoring_enabled", next).apply()
+                        val next = !prefs.getBoolean("capture_enabled", false)
+                        prefs.edit().clear().putBoolean("capture_enabled", next).apply()
                         renderState()
                     }
                     true
@@ -153,19 +153,19 @@ class FloatingControlService : Service() {
             text = if (accessibilityOn) "● ACCESSIBILITY ON" else "● ACCESSIBILITY OFF"
             setBackgroundColor(if (accessibilityOn) Color.rgb(22, 140, 72) else Color.GRAY)
         }
-        val monitoringOn = prefs.getBoolean("monitoring_enabled", false)
-        monitoringButton?.apply {
-            text = if (monitoringOn) "● MONITORING ON" else "● MONITORING OFF"
-            setBackgroundColor(if (monitoringOn) Color.rgb(22, 140, 72) else Color.rgb(198, 40, 40))
+        val captureOn = prefs.getBoolean("capture_enabled", false)
+        captureButton?.apply {
+            text = if (captureOn) "● CAPTURE ON" else "● CAPTURE OFF"
+            setBackgroundColor(if (captureOn) Color.rgb(22, 140, 72) else Color.rgb(198, 40, 40))
         }
     }
 
     override fun onDestroy() {
         handler.removeCallbacks(refreshTask)
         try { accessibilityButton?.let { wm.removeView(it) } } catch (_: Exception) { }
-        try { monitoringButton?.let { wm.removeView(it) } } catch (_: Exception) { }
+        try { captureButton?.let { wm.removeView(it) } } catch (_: Exception) { }
         accessibilityButton = null
-        monitoringButton = null
+        captureButton = null
         super.onDestroy()
     }
 
