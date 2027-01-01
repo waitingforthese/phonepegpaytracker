@@ -46,6 +46,20 @@ class MainActivity : Activity() {
             setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
         }
         root.addView(accessibilityButton)
+        val stopAppButton = Button(this).apply {
+            text = "APP STOP – Stop Monitoring & Floating Services"
+            isAllCaps = false
+            setOnClickListener {
+                getSharedPreferences("capture_session", MODE_PRIVATE).edit().clear()
+                    .putBoolean("monitoring_enabled", false).apply()
+                stopService(Intent(this@MainActivity, FloatingControlService::class.java))
+                // Android does not let an app disable its own Accessibility Service.
+                // The service remains enabled in Settings, but capture is disarmed.
+                Toast.makeText(this@MainActivity, "Monitoring and floating controls stopped. Turn Accessibility off in Android Settings if required.", Toast.LENGTH_LONG).show()
+                finishAndRemoveTask()
+            }
+        }
+        root.addView(stopAppButton)
         val scroll = ScrollView(this)
         list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(16,12,16,16) }
         scroll.addView(list)
